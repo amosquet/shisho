@@ -119,5 +119,15 @@
   - **Relation Resolution:** Notes and reminders accept an optional `book` parameter (ID, title, author, or ISBN) resolved to the user's `shisho_books` record ID (`resolve_user_book_id`), with Discord slash command autocomplete.
   - **Filtering & Unlinking:** Filter `/notes`, `/reminders`, `get_notes`, and `list_reminders` by linked book, display linked book titles (`📚`), and pass `"none"` / `"unlink"` when updating to clear a link.
 
+## Movie & TV Show Logging (Watchlist)
+- **Commands:** `/watch log`, `/watch edit`, `/watch list`, `/watch delete`, `/watch info`
+- **AI Tools:** `add_media`, `get_watchlist`, `update_media`, `delete_media`
+- **Features:**
+  - **Personal Multi-User Logging:** Stores each user's movies and TV shows in PocketBase (`shisho_media` collection) scoped by `owner`, public-by-default for any `/register`-linked user.
+  - **Half-Star Ratings (`0.5–5.0`):** Supports Letterboxd-style half-star ratings (`0.5` increments, `0` to clear) across slash commands and natural language AI logging.
+  - **TV Progress & Rewatches:** Tracks `currentSeason`, `currentEpisode`, `totalSeasons`, `totalEpisodes`, `runtime`, `rewatchCount` (with `/watch log rewatch:True` incrementing existing entries), `review`, `startDate`, and `endDate`.
+  - **TMDB + Zero-Config Fallbacks:** `utils/tmdb.py` fetches metadata and posters from TMDB (supporting v3 API keys and v4 Bearer tokens) with local caching (`data/media_cache.json`), and automatically falls back to TVMaze (TV shows) and iTunes Search (movies) when `TMDB_API_KEY` is omitted.
+
+
 
 

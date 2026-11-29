@@ -52,6 +52,14 @@ I can control Shisho remotely by sending commands via email or SMS (using email-
 - `/addbook [status] [title] [author] [publish_date] [isbn] [start_date] [end_date] [cover_image]`: Adds a book to the PocketBase reading list.
 - `/deletebook <book>`: Removes a book from your reading list (supports title, ISBN, or interactive autocomplete).
 
+### Movies & TV Shows (Public)
+
+- `/watch log <title> <status> [media_type] [year] [rating] [season] [episode] [review] [watched_date] [rewatch] [cover_image]`: Log a movie or TV show with half-star ratings (`0.5–5.0`), automatic TMDB / TVMaze / iTunes metadata lookup, and rewatch tracking.
+- `/watch edit <media> [...]`: Update status, half-star rating, season/episode progress, dates, or review (with autocomplete).
+- `/watch list [status] [media_type]`: View your personal watchlist and watch stats.
+- `/watch delete <media>`: Remove an entry from your watchlist.
+- `/watch info <query> [media_type] [year]`: Look up movie or TV show details with 1-click quick-log buttons.
+
 ### Book Recommendations & Suggestions (Public)
 
 - `/suggest [title] [author] [isbn] [recipient] [message] [is_public]`: Anyone can suggest or recommend books! You can recommend a book directly to a friend with an optional note, or make a public recommendation. Automatically fetches covers and synopsis details via Google Books, and includes an interactive button for recipients to add the book to their reading list.

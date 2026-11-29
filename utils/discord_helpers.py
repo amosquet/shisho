@@ -333,7 +333,7 @@ def is_user_authorized(user_id: Union[int, str], cog_name: str) -> bool:
         return True
 
     # Public-by-default cogs (unless explicitly configured)
-    if enable_val is None and cog_clean in ("AUTH",):
+    if enable_val is None and cog_clean in ("AUTH", "WATCHLIST"):
         return True
 
     # Check whitelist IDs from persistent storage or environment

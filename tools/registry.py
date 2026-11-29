@@ -16,6 +16,16 @@ from tools.reading_list import (
     handle_update_book,
     handle_delete_book,
 )
+from tools.watchlist import (
+    ADD_MEDIA_TOOL,
+    GET_WATCHLIST_TOOL,
+    UPDATE_MEDIA_TOOL,
+    DELETE_MEDIA_TOOL,
+    handle_add_media,
+    handle_get_watchlist,
+    handle_update_media,
+    handle_delete_media,
+)
 from tools.recommendations import (
     GET_RECOMMENDATIONS_TOOL,
     ADD_RECOMMENDATION_TOOL,
@@ -170,6 +180,10 @@ ALL_FUNCTION_DECLARATIONS: list[types.FunctionDeclaration] = [
     GET_READING_LIST_TOOL,
     UPDATE_BOOK_TOOL,
     DELETE_BOOK_TOOL,
+    ADD_MEDIA_TOOL,
+    GET_WATCHLIST_TOOL,
+    UPDATE_MEDIA_TOOL,
+    DELETE_MEDIA_TOOL,
     SET_REMINDER_TOOL,
     BATCH_SET_REMINDERS_TOOL,
     LIST_REMINDERS_TOOL,
@@ -249,6 +263,13 @@ READING_LIST_DECLARATIONS: list[types.FunctionDeclaration] = [
     ADD_RECOMMENDATION_TOOL,
     DELETE_RECOMMENDATION_TOOL,
     GENERATE_READING_PLAN_TOOL,
+]
+
+WATCHLIST_DECLARATIONS: list[types.FunctionDeclaration] = [
+    ADD_MEDIA_TOOL,
+    GET_WATCHLIST_TOOL,
+    UPDATE_MEDIA_TOOL,
+    DELETE_MEDIA_TOOL,
 ]
 
 REMINDER_DECLARATIONS: list[types.FunctionDeclaration] = [
@@ -361,6 +382,14 @@ def select_tools_for_query(
         selected_decls.extend(READING_LIST_DECLARATIONS)
         matched_domains += 1
 
+    if any(k in t for k in [
+        "movie", "movies", "film", "films", "show", "shows", "series", "tv",
+        "episode", "season", "watch", "watched", "watching", "watchlist",
+        "cinema", "anime", "rewatch", "letterboxd"
+    ]):
+        selected_decls.extend(WATCHLIST_DECLARATIONS)
+        matched_domains += 1
+
     if any(k in t for k in ["remind", "alarm", "schedule", "calendar", "event", "todo", "ical"]):
         selected_decls.extend(REMINDER_DECLARATIONS)
         matched_domains += 1
@@ -413,6 +442,10 @@ TOOL_HANDLERS: dict[str, Callable[[Any, dict, str], Coroutine[Any, Any, str]]] =
     "get_reading_list": handle_get_reading_list,
     "update_book": handle_update_book,
     "delete_book": handle_delete_book,
+    "add_media": handle_add_media,
+    "get_watchlist": handle_get_watchlist,
+    "update_media": handle_update_media,
+    "delete_media": handle_delete_media,
     "get_recommendations": handle_get_recommendations,
     "add_recommendation": handle_add_recommendation,
     "delete_recommendation": handle_delete_recommendation,
