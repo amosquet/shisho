@@ -59,6 +59,7 @@ I can control Shisho remotely by sending commands via email or SMS (using email-
 - `/watch list [status] [media_type]`: View your personal watchlist and watch stats.
 - `/watch delete <media>`: Remove an entry from your watchlist.
 - `/watch info <query> [media_type] [year]`: Look up movie or TV show details with 1-click quick-log buttons.
+- `/movie [query] [media_type]` (or `!movie`): Launch the AI Movie Concierge for watchlist-aware movie and TV recommendations with 1-click `Planned` watchlist adding.
 
 ### Book Recommendations & Suggestions (Public)
 
@@ -93,6 +94,7 @@ Set custom reminders using natural language times. The bot will send you a Direc
 - `/ask [prompt] [image] [audio]`: Ask Shisho questions, upload images (book covers, assignments, schedules), or share audio memos.
 - **Smart Reply & Mention Action**: Reply to any message in a channel or thread and tag `@Shisho` (e.g. `@Shisho add this book`, `@Shisho remind me tomorrow at 5pm`, `@Shisho save this note`, or simply `@Shisho`). Shisho will inspect the referenced message and conversation history, determine the best course of action, and execute the corresponding database tools automatically.
 - `/recommend [query]`: Access the AI Book Concierge for tailored book recommendations.
+- `/movie [query] [media_type]`: Access the AI Movie Concierge for tailored movie & TV recommendations with 1-click watchlist adding.
 
 ### Anki Flashcards & Study Decks (.apkg)
 

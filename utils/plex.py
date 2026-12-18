@@ -2447,6 +2447,56 @@ class PlexMusicMonitor:
                 })
         return results[:safe_limit]
 
+    async def check_video_in_library(
+        self, title: str, media_type: str = "movie", year: str = ""
+    ) -> bool:
+        """Return True if a matching movie or TV show exists in any Plex library."""
+        clean_title = (title or "").strip()
+        if not self.is_configured or not clean_title:
+            return False
+
+        clean_type = (media_type or "").strip().lower()
+        plex_type = "show" if clean_type in ("tv", "show", "series") else "movie"
+
+        def _norm(val: str) -> str:
+            t = (val or "").lower().strip()
+            t = re.sub(r"^(?:the|a|an)\s+", "", t)
+            t = re.sub(r"[^\w\s]", "", t)
+            return " ".join(t.split())
+
+        norm_target = _norm(clean_title)
+        if not norm_target:
+            return False
+
+        year_match = re.search(r"([0-9]{4})", str(year or ""))
+        target_year = year_match.group(1) if year_match else ""
+
+        try:
+            results = await self._search_any_plex_library(
+                clean_title, media_type=plex_type, limit=10
+            )
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+                if _norm(str(item.get("title") or "")) != norm_target:
+                    continue
+
+                raw = item.get("raw")
+                raw_year = raw.get("year") if isinstance(raw, dict) else None
+                item_year = str(raw_year).strip() if raw_year is not None else ""
+                if (
+                    target_year
+                    and re.fullmatch(r"[0-9]{4}", item_year)
+                    and abs(int(target_year) - int(item_year)) > 1
+                ):
+                    continue
+
+                return True
+        except Exception:
+            return False
+
+        return False
+
     async def _resolve_metadata_item(
         self,
         query_or_id: str = "",

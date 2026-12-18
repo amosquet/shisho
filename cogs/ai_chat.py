@@ -1227,8 +1227,10 @@ class AIChat(commands.Cog):
     _build_thread_contents = _build_channel_contents
 
     async def _is_ai_chat_thread(self, thread: discord.Thread) -> bool:
-        if thread.name.startswith("Recommend: ") or thread.name.startswith(
-            "Recommendations: "
+        if (
+            thread.name.startswith("Recommend: ")
+            or thread.name.startswith("Recommendations: ")
+            or thread.name.startswith("Movie Concierge: ")
         ):
             return False
 
@@ -1255,6 +1257,11 @@ class AIChat(commands.Cog):
                 starter_msg.clean_content.startswith("!recommend")
                 or "**Recommendations:**" in starter_msg.clean_content
                 or "**Book Recommendations**" in starter_msg.clean_content
+                or starter_msg.clean_content.lower().startswith(
+                    ("!movie", "!movierecommend", "!movierec")
+                )
+                or "**Movie Recommendations:**" in starter_msg.clean_content
+                or "**Movie Recommendations**" in starter_msg.clean_content
             ):
                 return False
 

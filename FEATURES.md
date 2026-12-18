@@ -35,6 +35,14 @@
 - **Description:** Integrates an LLM (like Gemini or Claude) to provide highly specific book recommendations based on natural language queries (e.g., "I want a fast-paced sci-fi book similar to Project Hail Mary, but shorter").
 - **Workflow:** The AI provides a curated list, and you can instantly add any of the suggested books to your reading list.
 
+## AI Movie Concierge
+- **Commands:** `/movie [query] [media_type]` or `!movie [query]` (aliases: `!movierecommend`, `!movierec`)
+- **Description:** Watchlist-aware Gemini AI concierge that delivers tailored movie and TV show recommendations using your watch history and ratings for personalization while automatically excluding titles already on your watchlist.
+- **Features:**
+  - **Threaded Follow-Ups:** Refine or steer recommendations conversationally inside a dedicated thread.
+  - **1-Click Watchlist Adding:** Add any recommended title directly to your `Planned` watchlist with automatic TMDB, iTunes, and TVMaze metadata and poster fetching.
+  - **Plex Availability Indicator:** Optionally flags when a recommended movie or show is already available in your Plex library.
+
 ## General AI Chat
 - **Command:** `!gemini <prompt>` or `/gemini`
 - **Description:** A simple passthrough command to send general prompts and questions to the Gemini API right from within Discord. 
