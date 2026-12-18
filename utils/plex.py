@@ -263,6 +263,11 @@ class PlexMusicMonitor:
         self._video_sections: dict[str, list[dict[str, Any]]] | None = None
         self._video_sections_cached_at: float = 0.0
 
+        # Resolved Plex account ID cache (for PLEX_USER history filtering)
+        self._user_account_id: str | None = None
+        self._user_account_cached_at: float = 0.0
+        self._account_lock = asyncio.Lock()
+
         # Last played track persisted across restarts
         self._last_played: dict[str, Any] | None = None
         self._last_persisted_key: str = ""
@@ -349,7 +354,7 @@ class PlexMusicMonitor:
 
     async def _get_http_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            timeout = aiohttp.ClientTimeout(total=6.0)
+            timeout = aiohttp.ClientTimeout(total=10.0)
             self._session = aiohttp.ClientSession(timeout=timeout)
         return self._session
 
@@ -877,12 +882,15 @@ class PlexMusicMonitor:
                         children: list[dict[str, Any]] = []
                         dirs: list[dict[str, Any]] = []
                         hubs: list[dict[str, Any]] = []
+                        accounts: list[dict[str, Any]] = []
                         for elem in root:
                             tag_low = elem.tag.lower()
                             if tag_low == "hub":
                                 hub_dict = dict(elem.attrib)
                                 hub_dict["Metadata"] = [dict(sub.attrib) for sub in elem]
                                 hubs.append(hub_dict)
+                            elif tag_low == "account":
+                                accounts.append(dict(elem.attrib))
                             elif tag_low == "directory":
                                 d_dict = dict(elem.attrib)
                                 locs = [dict(loc.attrib) for loc in elem.findall("Location")]
@@ -919,6 +927,8 @@ class PlexMusicMonitor:
                             res["Directory"] = dirs
                         if hubs:
                             res["Hub"] = hubs
+                        if accounts:
+                            res["Account"] = accounts
                         return res
         except Exception:
             return {}
@@ -926,12 +936,50 @@ class PlexMusicMonitor:
 
     async def _fetch_plex_items(self, query_path: str) -> list[dict[str, Any]]:
         container = await self._fetch_plex_container(query_path)
-        metadata = container.get("Metadata") or []
+        metadata = container.get("Metadata") or container.get("Video") or []
         if isinstance(metadata, dict):
             return [metadata]
         if isinstance(metadata, list):
             return [m for m in metadata if isinstance(m, dict)]
         return []
+
+    async def get_user_account_id(self, force_refresh: bool = False) -> str | None:
+        """Resolve and cache the numeric Plex accountID matching PLEX_USER via /accounts."""
+        if not self.is_configured or not self.plex_user:
+            return None
+        if self.plex_user.isdigit():
+            return self.plex_user
+
+        now = time.time()
+        if not force_refresh and self._user_account_id is not None:
+            if (now - self._user_account_cached_at) < self.section_cache_ttl:
+                return self._user_account_id
+
+        async with self._account_lock:
+            now = time.time()
+            if not force_refresh and self._user_account_id is not None:
+                if (now - self._user_account_cached_at) < self.section_cache_ttl:
+                    return self._user_account_id
+
+            container = await self._fetch_plex_container("/accounts")
+            accounts = container.get("Account") or container.get("Metadata") or []
+            if isinstance(accounts, dict):
+                accounts = [accounts]
+            elif not isinstance(accounts, list):
+                accounts = []
+
+            target = self.plex_user.lower()
+            for acc in accounts:
+                if not isinstance(acc, dict):
+                    continue
+                acc_id = str(acc.get("id") or "").strip()
+                acc_name = str(acc.get("name") or "").strip().lower()
+                if acc_id and (acc_name == target or acc_id.lower() == target):
+                    self._user_account_id = acc_id
+                    self._user_account_cached_at = time.time()
+                    return self._user_account_id
+
+            return None
 
     async def get_music_section_id(self, force_refresh: bool = False) -> str | None:
         """
@@ -4893,7 +4941,11 @@ class PlexMusicMonitor:
         state: str = "stopped",
         player_name: str = "",
     ) -> dict[str, Any]:
-        rating_key = str(raw.get("ratingKey") or raw.get("key") or "")
+        rating_key = str(raw.get("ratingKey") or "").strip()
+        if not rating_key:
+            raw_key = str(raw.get("key") or "").strip()
+            m_rk = re.search(r"/library/metadata/(\d+)", raw_key)
+            rating_key = m_rk.group(1) if m_rk else raw_key
         media_type = str(raw.get("type") or "movie").strip().lower()
         title = str(raw.get("title") or "Untitled").strip()
 
@@ -4954,6 +5006,7 @@ class PlexMusicMonitor:
         viewed_leaf_count = _safe_int(raw.get("viewedLeafCount"))
         leaf_count = _safe_int(raw.get("leafCount"))
         child_count = _safe_int(raw.get("childCount"))
+        last_watched_at = _safe_int(raw.get("lastViewedAt") or raw.get("viewedAt"))
         if media_type in ("show", "season"):
             watched = bool(
                 leaf_count is not None
@@ -4962,6 +5015,8 @@ class PlexMusicMonitor:
                 and viewed_leaf_count >= leaf_count
             )
         else:
+            if view_count == 0 and raw.get("viewedAt") is not None:
+                view_count = 1
             watched = view_count > 0
 
         raw_user_rating = _safe_float(raw.get("userRating"))
@@ -5014,7 +5069,7 @@ class PlexMusicMonitor:
             "leaf_count": leaf_count,
             "child_count": child_count,
             "watched": watched,
-            "last_watched_at": _safe_int(raw.get("lastViewedAt")),
+            "last_watched_at": last_watched_at,
             "added_at": _safe_int(raw.get("addedAt")),
             "library_section": str(raw.get("librarySectionTitle") or "").strip(),
             "section_id": str(raw.get("librarySectionID") or "").strip(),
@@ -5217,6 +5272,8 @@ class PlexMusicMonitor:
     async def _fetch_recent_video_from_plex(self) -> dict[str, Any] | None:
         """Fallback to fetch the most recently watched movie or episode from Plex."""
         sections = await self.get_video_sections()
+        account_id = await self.get_user_account_id() if self.plex_user else None
+        acc_param = f"&accountID={urllib.parse.quote(account_id)}" if account_id else ""
         queries: list[tuple[str, str]] = []
 
         movie_sections = sections.get("movies") or []
@@ -5224,13 +5281,18 @@ class PlexMusicMonitor:
             for sec in movie_sections:
                 queries.append((
                     "movie",
-                    f"/library/sections/{sec['key']}/all?type=1&sort=lastViewedAt:desc&lastViewedAt>>=0"
+                    f"/library/sections/{sec['key']}/all?type=1&unwatched=0&sort=lastViewedAt:desc"
                     "&X-Plex-Container-Start=0&X-Plex-Container-Size=2",
+                ))
+                queries.append((
+                    "history",
+                    f"/status/sessions/history/all?sort=viewedAt:desc&librarySectionID={sec['key']}{acc_param}"
+                    "&X-Plex-Container-Start=0&X-Plex-Container-Size=5",
                 ))
         elif not self._movie_library_filters:
             queries.append((
                 "movie",
-                "/library/all?type=1&sort=lastViewedAt:desc&lastViewedAt>>=0"
+                "/library/all?type=1&unwatched=0&sort=lastViewedAt:desc"
                 "&X-Plex-Container-Start=0&X-Plex-Container-Size=2",
             ))
 
@@ -5239,14 +5301,26 @@ class PlexMusicMonitor:
             for sec in show_sections:
                 queries.append((
                     "episode",
-                    f"/library/sections/{sec['key']}/all?type=4&sort=lastViewedAt:desc&lastViewedAt>>=0"
+                    f"/library/sections/{sec['key']}/all?type=4&unwatched=0&sort=lastViewedAt:desc"
                     "&X-Plex-Container-Start=0&X-Plex-Container-Size=2",
+                ))
+                queries.append((
+                    "history",
+                    f"/status/sessions/history/all?sort=viewedAt:desc&librarySectionID={sec['key']}{acc_param}"
+                    "&X-Plex-Container-Start=0&X-Plex-Container-Size=5",
                 ))
         elif not self._tv_library_filters:
             queries.append((
                 "episode",
-                "/library/all?type=4&sort=lastViewedAt:desc&lastViewedAt>>=0"
+                "/library/all?type=4&unwatched=0&sort=lastViewedAt:desc"
                 "&X-Plex-Container-Start=0&X-Plex-Container-Size=2",
+            ))
+
+        if not movie_sections and not show_sections and not self._movie_library_filters and not self._tv_library_filters:
+            queries.append((
+                "history",
+                f"/status/sessions/history/all?sort=viewedAt:desc{acc_param}"
+                "&X-Plex-Container-Start=0&X-Plex-Container-Size=10",
             ))
 
         if not queries:
@@ -5256,13 +5330,24 @@ class PlexMusicMonitor:
         candidates: list[dict[str, Any]] = []
         for (expected_type, _), raw_items in zip(queries, batches):
             for raw in raw_items:
-                item_type = str(raw.get("type") or expected_type).lower()
+                if not isinstance(raw, dict):
+                    continue
+                if expected_type == "history":
+                    raw_acc = raw.get("accountID")
+                    if account_id and raw_acc is not None and str(raw_acc).strip() != str(account_id):
+                        continue
+                    item_type = str(raw.get("type") or "").lower()
+                    if item_type not in ("movie", "episode"):
+                        continue
+                else:
+                    item_type = str(raw.get("type") or expected_type).lower()
                 sec_title = str(raw.get("librarySectionTitle") or "")
                 sec_id = str(raw.get("librarySectionID") or "")
                 if not self._matches_video_section(item_type, sec_title, sec_id):
                     continue
                 raw_copy = dict(raw)
-                raw_copy.setdefault("type", expected_type)
+                if expected_type != "history":
+                    raw_copy.setdefault("type", expected_type)
                 item = self._extract_video_dict(raw_copy, state="stopped")
                 item.update(self._extract_video_stream_info_json(raw_copy))
                 candidates.append(item)
@@ -5406,19 +5491,27 @@ class PlexMusicMonitor:
                 now = time.time()
                 if self._cached_watch_history is None or (now - self._cached_watch_history_at) >= self.watch_history_cache_ttl:
                     sections = await self.get_video_sections()
+                    account_id = await self.get_user_account_id() if self.plex_user else None
+                    acc_param = f"&accountID={urllib.parse.quote(account_id)}" if account_id else ""
                     movie_sections = sections.get("movies") or []
                     show_sections = sections.get("shows") or []
 
                     movie_paths: list[str] = []
+                    history_paths: list[str] = []
                     if movie_sections:
                         movie_paths = [
-                            f"/library/sections/{s['key']}/all?type=1&sort=lastViewedAt:desc&lastViewedAt>>=0"
+                            f"/library/sections/{s['key']}/all?type=1&unwatched=0&sort=lastViewedAt:desc"
                             "&X-Plex-Container-Start=0&X-Plex-Container-Size=25"
                             for s in movie_sections
                         ]
+                        history_paths.extend(
+                            f"/status/sessions/history/all?sort=viewedAt:desc&librarySectionID={s['key']}{acc_param}"
+                            "&X-Plex-Container-Start=0&X-Plex-Container-Size=25"
+                            for s in movie_sections
+                        )
                     elif not self._movie_library_filters:
                         movie_paths = [
-                            "/library/all?type=1&sort=lastViewedAt:desc&lastViewedAt>>=0"
+                            "/library/all?type=1&unwatched=0&sort=lastViewedAt:desc"
                             "&X-Plex-Container-Start=0&X-Plex-Container-Size=25"
                         ]
 
@@ -5426,24 +5519,35 @@ class PlexMusicMonitor:
                     show_paths: list[str] = []
                     if show_sections:
                         episode_paths = [
-                            f"/library/sections/{s['key']}/all?type=4&sort=lastViewedAt:desc&lastViewedAt>>=0"
+                            f"/library/sections/{s['key']}/all?type=4&unwatched=0&sort=lastViewedAt:desc"
                             "&X-Plex-Container-Start=0&X-Plex-Container-Size=25"
                             for s in show_sections
                         ]
                         show_paths = [
-                            f"/library/sections/{s['key']}/all?type=2&sort=lastViewedAt:desc&lastViewedAt>>=0"
+                            f"/library/sections/{s['key']}/all?type=2&sort=lastViewedAt:desc"
                             "&X-Plex-Container-Start=0&X-Plex-Container-Size=15"
                             for s in show_sections
                         ]
+                        history_paths.extend(
+                            f"/status/sessions/history/all?sort=viewedAt:desc&librarySectionID={s['key']}{acc_param}"
+                            "&X-Plex-Container-Start=0&X-Plex-Container-Size=25"
+                            for s in show_sections
+                        )
                     elif not self._tv_library_filters:
                         episode_paths = [
-                            "/library/all?type=4&sort=lastViewedAt:desc&lastViewedAt>>=0"
+                            "/library/all?type=4&unwatched=0&sort=lastViewedAt:desc"
                             "&X-Plex-Container-Start=0&X-Plex-Container-Size=25"
                         ]
                         show_paths = [
-                            "/library/all?type=2&sort=lastViewedAt:desc&lastViewedAt>>=0"
+                            "/library/all?type=2&sort=lastViewedAt:desc"
                             "&X-Plex-Container-Start=0&X-Plex-Container-Size=15"
                         ]
+
+                    if not movie_sections and not show_sections and not self._movie_library_filters and not self._tv_library_filters:
+                        history_paths.append(
+                            f"/status/sessions/history/all?sort=viewedAt:desc{acc_param}"
+                            "&X-Plex-Container-Start=0&X-Plex-Container-Size=50"
+                        )
 
                     tasks: list[tuple[str, Any]] = []
                     for p in movie_paths:
@@ -5452,26 +5556,45 @@ class PlexMusicMonitor:
                         tasks.append(("episode", self._fetch_plex_items(p)))
                     for p in show_paths:
                         tasks.append(("show", self._fetch_plex_items(p)))
+                    for p in history_paths:
+                        tasks.append(("history", self._fetch_plex_items(p)))
+                    tasks.append(("on_deck", self._fetch_plex_items("/hubs/continueWatching/items?X-Plex-Container-Start=0&X-Plex-Container-Size=15")))
                     tasks.append(("on_deck", self._fetch_plex_items("/library/onDeck?X-Plex-Container-Start=0&X-Plex-Container-Size=15")))
 
                     results = await asyncio.gather(*(coro for _, coro in tasks))
 
-                    recent_movies: list[dict[str, Any]] = []
-                    recent_episodes: list[dict[str, Any]] = []
-                    recent_shows: list[dict[str, Any]] = []
+                    movies_by_key: dict[str, dict[str, Any]] = {}
+                    episodes_by_key: dict[str, dict[str, Any]] = {}
+                    shows_by_key: dict[str, dict[str, Any]] = {}
                     on_deck: list[dict[str, Any]] = []
-                    seen_movies: set[str] = set()
-                    seen_episodes: set[str] = set()
-                    seen_shows: set[str] = set()
                     seen_deck: set[str] = set()
+
+                    def _merge_video(target: dict[str, dict[str, Any]], key: str, item: dict[str, Any]) -> None:
+                        existing = target.get(key)
+                        if existing is None:
+                            target[key] = item
+                            return
+                        new_ts = int(item.get("last_watched_at") or 0)
+                        old_ts = int(existing.get("last_watched_at") or 0)
+                        if new_ts > old_ts:
+                            existing["last_watched_at"] = new_ts
+                        if not existing.get("watched") and item.get("watched"):
+                            existing["watched"] = True
+                        if int(item.get("view_count") or 0) > int(existing.get("view_count") or 0):
+                            existing["view_count"] = item["view_count"]
 
                     for (kind, _), raw_items in zip(tasks, results):
                         for raw in raw_items:
                             if not isinstance(raw, dict):
                                 continue
-                            rk = str(raw.get("ratingKey") or raw.get("key") or "")
+                            rk = str(raw.get("ratingKey") or "").strip()
+                            if not rk:
+                                raw_key = str(raw.get("key") or "").strip()
+                                m_rk = re.search(r"/library/metadata/(\d+)", raw_key)
+                                rk = m_rk.group(1) if m_rk else raw_key
                             if not rk:
                                 continue
+
                             if kind == "on_deck":
                                 item_type = str(raw.get("type") or "").lower()
                                 if item_type not in ("movie", "episode"):
@@ -5486,6 +5609,23 @@ class PlexMusicMonitor:
                                 v = self._extract_video_dict(raw, state="stopped")
                                 v.update(self._extract_video_stream_info_json(raw))
                                 on_deck.append(v)
+                            elif kind == "history":
+                                raw_acc = raw.get("accountID")
+                                if account_id and raw_acc is not None and str(raw_acc).strip() != str(account_id):
+                                    continue
+                                item_type = str(raw.get("type") or "").lower()
+                                if item_type not in ("movie", "episode"):
+                                    continue
+                                sec_title = str(raw.get("librarySectionTitle") or "")
+                                sec_id = str(raw.get("librarySectionID") or "")
+                                if not self._matches_video_section(item_type, sec_title, sec_id):
+                                    continue
+                                v = self._extract_video_dict(raw, state="stopped")
+                                v.update(self._extract_video_stream_info_json(raw))
+                                if item_type == "movie":
+                                    _merge_video(movies_by_key, rk, v)
+                                else:
+                                    _merge_video(episodes_by_key, rk, v)
                             else:
                                 raw_copy = dict(raw)
                                 raw_copy.setdefault("type", kind)
@@ -5494,36 +5634,98 @@ class PlexMusicMonitor:
                                 sec_id = str(raw_copy.get("librarySectionID") or "")
                                 if not self._matches_video_section(item_type, sec_title, sec_id):
                                     continue
+                                if kind == "show":
+                                    has_watch = (
+                                        raw_copy.get("lastViewedAt") is not None
+                                        or int(raw_copy.get("viewedLeafCount") or 0) > 0
+                                        or int(raw_copy.get("viewCount") or 0) > 0
+                                    )
+                                    if not has_watch:
+                                        continue
                                 v = self._extract_video_dict(raw_copy, state="stopped")
                                 if kind in ("movie", "episode"):
                                     v.update(self._extract_video_stream_info_json(raw_copy))
-                                if kind == "movie" and rk not in seen_movies:
-                                    seen_movies.add(rk)
-                                    recent_movies.append(v)
-                                elif kind == "episode" and rk not in seen_episodes:
-                                    seen_episodes.add(rk)
-                                    recent_episodes.append(v)
-                                elif kind == "show" and rk not in seen_shows:
-                                    seen_shows.add(rk)
-                                    recent_shows.append(v)
+                                if kind == "movie":
+                                    _merge_video(movies_by_key, rk, v)
+                                elif kind == "episode":
+                                    _merge_video(episodes_by_key, rk, v)
+                                elif kind == "show":
+                                    _merge_video(shows_by_key, rk, v)
 
-                    recent_movies.sort(key=lambda x: int(x.get("last_watched_at") or 0), reverse=True)
-                    recent_episodes.sort(key=lambda x: int(x.get("last_watched_at") or 0), reverse=True)
-                    recent_shows.sort(key=lambda x: int(x.get("last_watched_at") or 0), reverse=True)
+                    recent_movies = sorted(
+                        movies_by_key.values(),
+                        key=lambda x: int(x.get("last_watched_at") or 0),
+                        reverse=True,
+                    )
+                    recent_episodes = sorted(
+                        episodes_by_key.values(),
+                        key=lambda x: int(x.get("last_watched_at") or 0),
+                        reverse=True,
+                    )
+                    recent_shows = sorted(
+                        shows_by_key.values(),
+                        key=lambda x: int(x.get("last_watched_at") or 0),
+                        reverse=True,
+                    )
+
+                    # Synthesize recent_shows from recent_episodes when show-level library query is empty
+                    if not recent_shows and recent_episodes:
+                        synth_shows: dict[str, dict[str, Any]] = {}
+                        for ep in recent_episodes:
+                            s_key = str(ep.get("grandparent_rating_key") or ep.get("show_title") or "").strip()
+                            if not s_key:
+                                continue
+                            ep_ts = int(ep.get("last_watched_at") or 0)
+                            if s_key not in synth_shows:
+                                synth_shows[s_key] = {
+                                    "rating_key": str(ep.get("grandparent_rating_key") or ""),
+                                    "media_type": "show",
+                                    "title": ep.get("show_title") or ep.get("title") or "Untitled",
+                                    "show_title": ep.get("show_title") or "",
+                                    "year": ep.get("year"),
+                                    "last_watched_at": ep_ts,
+                                    "view_count": int(ep.get("view_count") or 1),
+                                    "watched": False,
+                                    "thumb_path": ep.get("thumb_path", ""),
+                                    "cover_version": ep.get("cover_version", ""),
+                                }
+                            elif ep_ts > int(synth_shows[s_key].get("last_watched_at") or 0):
+                                synth_shows[s_key]["last_watched_at"] = ep_ts
+                        recent_shows = sorted(
+                            synth_shows.values(),
+                            key=lambda x: int(x.get("last_watched_at") or 0),
+                            reverse=True,
+                        )
+
                     recently_watched = sorted(
                         recent_movies + recent_episodes,
                         key=lambda x: int(x.get("last_watched_at") or 0),
                         reverse=True,
                     )
 
-                    self._cached_watch_history = {
-                        "recently_watched": recently_watched,
-                        "recent_movies": recent_movies,
-                        "recent_episodes": recent_episodes,
-                        "recent_shows": recent_shows,
-                        "on_deck": on_deck,
-                    }
-                    self._cached_watch_history_at = time.time()
+                    if recently_watched or recent_shows or on_deck:
+                        self._cached_watch_history = {
+                            "recently_watched": recently_watched,
+                            "recent_movies": recent_movies,
+                            "recent_episodes": recent_episodes,
+                            "recent_shows": recent_shows,
+                            "on_deck": on_deck,
+                        }
+                        self._cached_watch_history_at = time.time()
+                    else:
+                        self._cached_watch_history = None
+                        self._cached_watch_history_at = 0.0
+                        cached_empty = {
+                            "recently_watched": [],
+                            "recent_movies": [],
+                            "recent_episodes": [],
+                            "recent_shows": [],
+                            "on_deck": [],
+                        }
+                        return {
+                            "configured": True,
+                            **cached_empty,
+                        }
 
         cached = self._cached_watch_history or {}
         fmt = lambda lst: [self._format_public_video(x, base_url=base_url, state="stopped") for x in lst]
