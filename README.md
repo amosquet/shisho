@@ -61,6 +61,12 @@ I can control Shisho remotely by sending commands via email or SMS (using email-
 - `/watch info <query> [media_type] [year]`: Look up movie or TV show details with 1-click quick-log buttons.
 - `/movie [query] [media_type]` (or `!movie`): Launch the AI Movie Concierge for watchlist-aware movie and TV recommendations with 1-click `Planned` watchlist adding.
 
+### Plex Playback & Library
+
+- `/nowplaying`: Shows current Plex music playback with progress bar, audio quality, and cover art (falls back to active or last-watched movie/TV playback when music is idle).
+- `/nowwatching`: Shows current or last-watched Plex movie or TV show playback with episode info, progress bar, video quality, and poster art.
+- Ask Shisho in chat about your Plex music, movies, and TV shows—including what's playing or watching, watch history / On Deck, library search, details, and stats.
+
 ### Book Recommendations & Suggestions (Public)
 
 - `/suggest [title] [author] [isbn] [recipient] [message] [is_public]`: Anyone can suggest or recommend books! You can recommend a book directly to a friend with an optional note, or make a public recommendation. Automatically fetches covers and synopsis details via Google Books, and includes an interactive button for recipients to add the book to their reading list.

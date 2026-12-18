@@ -144,6 +144,10 @@ from tools.excel import (
 )
 from tools.plex import (
     GET_PLEX_STATUS_TOOL,
+    GET_PLEX_WATCH_HISTORY_TOOL,
+    SEARCH_PLEX_VIDEO_TOOL,
+    GET_PLEX_VIDEO_DETAILS_TOOL,
+    GET_PLEX_VIDEO_LIBRARY_STATS_TOOL,
     SEARCH_PLEX_MUSIC_TOOL,
     GET_PLEX_ALBUM_DETAILS_TOOL,
     GET_PLEX_ARTIST_DETAILS_TOOL,
@@ -158,6 +162,10 @@ from tools.plex import (
     ADD_MUSIC_SUGGESTION_TOOL,
     DELETE_MUSIC_SUGGESTION_TOOL,
     handle_get_plex_status,
+    handle_get_plex_watch_history,
+    handle_search_plex_video,
+    handle_get_plex_video_details,
+    handle_get_plex_video_library_stats,
     handle_search_plex_music,
     handle_get_plex_album_details,
     handle_get_plex_artist_details,
@@ -230,6 +238,10 @@ ALL_FUNCTION_DECLARATIONS: list[types.FunctionDeclaration] = [
     EXCEL_EXPORT_WORKBOOK_TOOL,
     EXCEL_LIST_WORKBOOKS_TOOL,
     GET_PLEX_STATUS_TOOL,
+    GET_PLEX_WATCH_HISTORY_TOOL,
+    SEARCH_PLEX_VIDEO_TOOL,
+    GET_PLEX_VIDEO_DETAILS_TOOL,
+    GET_PLEX_VIDEO_LIBRARY_STATS_TOOL,
     SEARCH_PLEX_MUSIC_TOOL,
     GET_PLEX_ALBUM_DETAILS_TOOL,
     GET_PLEX_ARTIST_DETAILS_TOOL,
@@ -326,8 +338,20 @@ EXCEL_DECLARATIONS: list[types.FunctionDeclaration] = [
     EXCEL_LIST_WORKBOOKS_TOOL,
 ]
 
+PLEX_VIDEO_DECLARATIONS: list[types.FunctionDeclaration] = [
+    GET_PLEX_STATUS_TOOL,
+    GET_PLEX_WATCH_HISTORY_TOOL,
+    SEARCH_PLEX_VIDEO_TOOL,
+    GET_PLEX_VIDEO_DETAILS_TOOL,
+    GET_PLEX_VIDEO_LIBRARY_STATS_TOOL,
+]
+
 PLEX_DECLARATIONS: list[types.FunctionDeclaration] = [
     GET_PLEX_STATUS_TOOL,
+    GET_PLEX_WATCH_HISTORY_TOOL,
+    SEARCH_PLEX_VIDEO_TOOL,
+    GET_PLEX_VIDEO_DETAILS_TOOL,
+    GET_PLEX_VIDEO_LIBRARY_STATS_TOOL,
     SEARCH_PLEX_MUSIC_TOOL,
     GET_PLEX_ALBUM_DETAILS_TOOL,
     GET_PLEX_ARTIST_DETAILS_TOOL,
@@ -385,9 +409,10 @@ def select_tools_for_query(
     if any(k in t for k in [
         "movie", "movies", "film", "films", "show", "shows", "series", "tv",
         "episode", "season", "watch", "watched", "watching", "watchlist",
-        "cinema", "anime", "rewatch", "letterboxd"
+        "cinema", "anime", "rewatch", "letterboxd", "on deck", "continue watching"
     ]):
         selected_decls.extend(WATCHLIST_DECLARATIONS)
+        selected_decls.extend(PLEX_VIDEO_DECLARATIONS)
         matched_domains += 1
 
     if any(k in t for k in ["remind", "alarm", "schedule", "calendar", "event", "todo", "ical"]):
@@ -417,7 +442,8 @@ def select_tools_for_query(
     if any(k in t for k in [
         "plex", "music", "song", "track", "album", "artist", "playlist",
         "playing", "played", "listen", "listening", "audio", "tune", "tunes",
-        "hear", "heard", "soundtrack", "playback", "now playing", "nowplaying"
+        "hear", "heard", "soundtrack", "playback", "now playing", "nowplaying",
+        "now watching", "nowwatching", "on deck", "continue watching"
     ]):
         selected_decls.extend(PLEX_DECLARATIONS)
         matched_domains += 1
@@ -426,14 +452,25 @@ def select_tools_for_query(
     if matched_domains >= 3:
         return GENERAL_AI_CHAT_TOOLS if enable_grounding else AI_CHAT_TOOLS
 
+    # Deduplicate declarations by name while preserving order
+    deduped_decls: list[types.FunctionDeclaration] = []
+    seen_names: set[str] = set()
+    for decl in selected_decls:
+        d_name = getattr(decl, "name", None)
+        if d_name and d_name in seen_names:
+            continue
+        if d_name:
+            seen_names.add(d_name)
+        deduped_decls.append(decl)
+
     if enable_grounding:
         return [
             types.Tool(
-                function_declarations=selected_decls,
+                function_declarations=deduped_decls,
                 google_search=types.GoogleSearch(),
             )
         ]
-    return [types.Tool(function_declarations=selected_decls)]
+    return [types.Tool(function_declarations=deduped_decls)]
 
 
 # Dispatch Table mapping tool names to async execution handlers
@@ -492,6 +529,10 @@ TOOL_HANDLERS: dict[str, Callable[[Any, dict, str], Coroutine[Any, Any, str]]] =
     "excel_export_workbook": handle_excel_export_workbook,
     "excel_list_workbooks": handle_excel_list_workbooks,
     "get_plex_status": handle_get_plex_status,
+    "get_plex_watch_history": handle_get_plex_watch_history,
+    "search_plex_video": handle_search_plex_video,
+    "get_plex_video_details": handle_get_plex_video_details,
+    "get_plex_video_library_stats": handle_get_plex_video_library_stats,
     "search_plex_music": handle_search_plex_music,
     "get_plex_album_details": handle_get_plex_album_details,
     "get_plex_artist_details": handle_get_plex_artist_details,
