@@ -1,8 +1,5 @@
 import io
-import mimetypes
 import os
-import smtplib
-from email.message import EmailMessage
 
 import aiohttp
 import discord
@@ -16,7 +13,9 @@ from utils.db import (
     run_in_executor,
 )
 from utils.discord_helpers import is_user_authorized
+from utils.env import parse_int_env
 from utils.pdf import compile_text_to_pdf, is_pdf
+from utils.smtp import send_email
 
 
 class RetryPrintWithEmailView(discord.ui.View):
@@ -79,7 +78,7 @@ class PrintCog(commands.Cog, name="Print"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.smtp_host = os.getenv("EMAIL_SMTP_HOST")
-        self.smtp_port = int(os.getenv("EMAIL_SMTP_PORT", 465))
+        self.smtp_port = parse_int_env("EMAIL_SMTP_PORT", 465)
         self.smtp_user = os.getenv("EMAIL_USER")
         self.smtp_pass = os.getenv("EMAIL_PASS")
         self.printer_email = os.getenv("PRINTER_EMAIL")
@@ -88,7 +87,10 @@ class PrintCog(commands.Cog, name="Print"):
             name="Print Attachment",
             callback=self.print_attachment_ctx,
         )
-        self.bot.tree.add_command(self.ctx_menu)
+
+    async def cog_load(self):
+        if self.bot.tree.get_command(self.ctx_menu.name, type=self.ctx_menu.type) is None:
+            self.bot.tree.add_command(self.ctx_menu)
 
     async def cog_unload(self):
         self.bot.tree.remove_command(self.ctx_menu.name, type=self.ctx_menu.type)
@@ -102,29 +104,16 @@ class PrintCog(commands.Cog, name="Print"):
                 "Printer email (PRINTER_EMAIL) or SMTP settings are not fully configured."
             )
 
-        msg = EmailMessage()
-        msg["Subject"] = subject
-        msg["From"] = self.smtp_user
-        msg["To"] = self.printer_email
-        msg.set_content(
-            f"Print job sent from Shisho Discord Bot.\nFilename: {filename}"
+        send_email(
+            self.printer_email,
+            subject,
+            f"Print job sent from Shisho Discord Bot.\nFilename: {filename}",
+            attachments=[(filename, file_bytes)],
+            smtp_host=self.smtp_host,
+            smtp_port=self.smtp_port,
+            smtp_user=self.smtp_user,
+            smtp_pass=self.smtp_pass,
         )
-
-        ctype, encoding = mimetypes.guess_type(filename)
-        if ctype is None or encoding is not None:
-            ctype = "application/octet-stream"
-        maintype, subtype = ctype.split("/", 1)
-
-        msg.add_attachment(
-            file_bytes,
-            maintype=maintype,
-            subtype=subtype,
-            filename=filename,
-        )
-
-        with smtplib.SMTP_SSL(self.smtp_host, self.smtp_port) as server:
-            server.login(self.smtp_user, self.smtp_pass)
-            server.send_message(msg)
 
     def _add_to_pocketbase(
         self,

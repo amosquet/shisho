@@ -3,7 +3,7 @@
 import json
 from typing import Any, Callable, TypeVar
 
-from utils.db import _get_pb_field as get_pb_field
+from utils.db import get_pb_field
 
 T = TypeVar("T")
 

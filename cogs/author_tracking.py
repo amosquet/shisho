@@ -12,26 +12,30 @@ import sentry_sdk
 
 from utils import google_books
 from utils.db import get_pb_client, get_discord_user_id, run_in_executor
+from utils.env import get_owner_id
 
 NOTIFIED_BOOKS_FILE = os.path.join("data", "notified_books.json")
 
 class AuthorTracking(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.pb_url = os.getenv("POCKETBASE_URL")
-        self.pb_user = os.getenv("POCKETBASE_USER")
-        self.pb_password = os.getenv("POCKETBASE_PASSWORD")
         self.google_books_api_key = os.getenv("GOOGLE_BOOKS_API_KEY")
-        self.owner_id = int(os.getenv("OWNER_ID", "0"))
-        
-        if self.pb_url and self.pb_user and self.pb_password and self.google_books_api_key and self.owner_id:
-            self.check_new_releases.start()
+        self.owner_id = get_owner_id()
+
+    async def cog_load(self):
+        has_pb_config = all(
+            os.getenv(k) for k in ("POCKETBASE_URL", "POCKETBASE_USER", "POCKETBASE_PASSWORD")
+        )
+        if has_pb_config and self.google_books_api_key and self.owner_id:
+            if not self.check_new_releases.is_running():
+                self.check_new_releases.start()
 
     def get_pb_client(self):
         return get_pb_client()
 
     def cog_unload(self):
-        self.check_new_releases.cancel()
+        if self.check_new_releases.is_running():
+            self.check_new_releases.cancel()
 
     def load_notified_books(self) -> set:
         target_file = NOTIFIED_BOOKS_FILE

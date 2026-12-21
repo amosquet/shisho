@@ -13,24 +13,28 @@ from utils.db import (
     prepare_file_upload_payload,
     run_in_executor,
 )
+from utils.env import get_owner_id
 
 class ReadingListSync(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.pb_url = os.getenv("POCKETBASE_URL")
-        self.pb_user = os.getenv("POCKETBASE_USER")
-        self.pb_password = os.getenv("POCKETBASE_PASSWORD")
         self.google_books_api_key = os.getenv("GOOGLE_BOOKS_API_KEY")
-        self.owner_id = int(os.getenv("OWNER_ID", "0"))
-        
-        if self.pb_url and self.pb_user and self.pb_password and self.owner_id:
-            self.sync_reading_list.start()
+        self.owner_id = get_owner_id()
+
+    async def cog_load(self):
+        has_pb_config = all(
+            os.getenv(k) for k in ("POCKETBASE_URL", "POCKETBASE_USER", "POCKETBASE_PASSWORD")
+        )
+        if has_pb_config and self.owner_id:
+            if not self.sync_reading_list.is_running():
+                self.sync_reading_list.start()
 
     def get_pb_client(self):
         return get_pb_client()
 
     def cog_unload(self):
-        self.sync_reading_list.cancel()
+        if self.sync_reading_list.is_running():
+            self.sync_reading_list.cancel()
 
     async def _sync_logic(self):
         def _fetch_books():

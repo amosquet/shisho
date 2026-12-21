@@ -1,10 +1,8 @@
 import asyncio
 from datetime import datetime
 import email
-from email.message import EmailMessage
 import imaplib
 import os
-import smtplib
 import socket
 import ssl
 from typing import Callable, Coroutine
@@ -17,8 +15,10 @@ import sentry_sdk
 
 from tools.anki import CREATE_ANKI_DECK_TOOL
 from tools.registry import TOOL_HANDLERS, execute_tool
+from utils.env import get_owner_id, parse_int_env
 from utils.gemini_files import stage_or_inline_part
 from utils.llm import get_gemini_client, get_gemini_model, generate_content_with_retry
+from utils.smtp import send_email
 
 
 def is_isbn(s: str) -> bool:
@@ -33,8 +33,8 @@ class EmailGateway(commands.Cog):
         self.bot = bot
         self.email_host = os.getenv("EMAIL_HOST")
         self.email_smtp_host = os.getenv("EMAIL_SMTP_HOST")
-        self.email_port = int(os.getenv("EMAIL_PORT", 993))
-        self.email_smtp_port = int(os.getenv("EMAIL_SMTP_PORT", 465))
+        self.email_port = parse_int_env("EMAIL_PORT", 993)
+        self.email_smtp_port = parse_int_env("EMAIL_SMTP_PORT", 465)
         self.email_user = os.getenv("EMAIL_USER")
         self.email_pass = os.getenv("EMAIL_PASS")
         allowed = os.getenv("ALLOWED_EMAILS", "")
@@ -68,19 +68,23 @@ class EmailGateway(commands.Cog):
             "!deck": self._handle_flashcards,
         }
 
+    async def cog_load(self):
+        self._is_unloaded = False
         if self.email_host and self.email_user and self.email_pass:
-            self._idle_task = self.bot.loop.create_task(self.start_idle())
+            if self._idle_task is None or self._idle_task.done():
+                self._idle_task = asyncio.create_task(self.start_idle())
 
     def cog_unload(self):
         self._is_unloaded = True
-        if self._idle_task:
+        if self._idle_task and not self._idle_task.done():
             self._idle_task.cancel()
+        self._idle_task = None
 
     def _get_owner_id(self) -> str:
         reminders_cog = self.bot.get_cog("Reminders")
         if reminders_cog and hasattr(reminders_cog, "owner_id"):
             return str(reminders_cog.owner_id)
-        return str(os.getenv("OWNER_ID", "0"))
+        return str(get_owner_id())
 
     async def start_idle(self):
         await self.bot.wait_until_ready()
@@ -516,26 +520,17 @@ class EmailGateway(commands.Cog):
         await asyncio.to_thread(self._send_email, sender, f"Re: {subject or 'Command'}", clean_response, out_attachments)
 
     def _send_email(self, to_addr: str, subject: str, body: str, out_attachments: list = None):
-        msg = EmailMessage()
-        msg.set_content(body)
-        msg["Subject"] = subject
-        msg["From"] = self.email_user
-        msg["To"] = to_addr
-
-        if out_attachments:
-            import mimetypes
-            for filename, file_data in out_attachments:
-                ctype, encoding = mimetypes.guess_type(filename)
-                if ctype is None or encoding is not None:
-                    ctype = "application/octet-stream"
-                maintype, subtype = ctype.split("/", 1)
-                msg.add_attachment(file_data, maintype=maintype, subtype=subtype, filename=filename)
-
         try:
-            server = smtplib.SMTP_SSL(self.email_smtp_host, self.email_smtp_port)
-            server.login(self.email_user, self.email_pass)
-            server.send_message(msg)
-            server.quit()
+            send_email(
+                to_addr,
+                subject,
+                body,
+                attachments=out_attachments,
+                smtp_host=self.email_smtp_host,
+                smtp_port=self.email_smtp_port,
+                smtp_user=self.email_user,
+                smtp_pass=self.email_pass,
+            )
         except Exception as e:
             print(f"Failed to send email reply: {e}")
             sentry_sdk.capture_exception(e)

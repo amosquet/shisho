@@ -32,11 +32,8 @@ from utils.db import (
     user_book_autocomplete_choices,
 )
 from utils.discord_helpers import UNLINKED_ACCOUNT_MESSAGE
-
-
-def _parse_owner_id() -> int:
-    raw = os.getenv("OWNER_ID", "0").strip()
-    return int(raw) if raw.isdigit() else 0
+from utils.env import get_owner_id
+from utils.smtp import is_smtp_configured, send_email
 
 
 def _call_pb_client(refresh: bool = False):
@@ -56,7 +53,7 @@ class Reminders(commands.Cog):
         self.pb_url = os.getenv("POCKETBASE_URL")
         self.pb_user = os.getenv("POCKETBASE_USER")
         self.pb_password = os.getenv("POCKETBASE_PASSWORD")
-        self.owner_id = _parse_owner_id()
+        self.owner_id = get_owner_id()
 
         allowed = os.getenv("ALLOWED_EMAILS", "")
         self.owner_email = allowed.split(",")[0].strip() if allowed else ""
@@ -87,7 +84,8 @@ class Reminders(commands.Cog):
     async def cog_load(self):
         if self.pb_url and self.pb_user and self.pb_password:
             self._scheduler.start()
-            self.fallback_sync.start()
+            if not self.fallback_sync.is_running():
+                self.fallback_sync.start()
 
     def cog_unload(self):
         self.fallback_sync.cancel()
@@ -783,19 +781,17 @@ class Reminders(commands.Cog):
                 f"Could not find or fetch Discord user {user_id} to deliver reminder DM."
             )
 
-        if user_id == self.owner_id and self.owner_email:
-            email_cog = self.bot.get_cog("EmailGateway")
-            if email_cog:
-                try:
-                    await asyncio.to_thread(
-                        email_cog._send_email,
-                        self.owner_email,
-                        "Shisho Bot Reminder",
-                        f"Reminder: {text}",
-                    )
-                except Exception as e:
-                    print(f"Failed to send email reminder: {e}")
-                    sentry_sdk.capture_exception(e)
+        if user_id == self.owner_id and self.owner_email and is_smtp_configured():
+            try:
+                await asyncio.to_thread(
+                    send_email,
+                    self.owner_email,
+                    "Shisho Bot Reminder",
+                    f"Reminder: {text}",
+                )
+            except Exception as e:
+                print(f"Failed to send email reminder: {e}")
+                sentry_sdk.capture_exception(e)
 
 
 async def setup(bot):

@@ -1,15 +1,14 @@
-import os
-
 import discord
 from discord.ext import commands
 
 from utils.discord_helpers import is_user_authorized
+from utils.env import get_owner_id
 
 
 class Notifications(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.owner_id = int(os.getenv("OWNER_ID", "0"))
+        self.owner_id = get_owner_id()
 
     @commands.Cog.listener()
     async def on_message(self, message):
