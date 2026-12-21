@@ -4,12 +4,12 @@ Includes message splitting and dynamic persistent whitelist authorization checks
 """
 
 import asyncio
-import json
 import os
 import re
 from typing import Union
 
 from utils.db import run_in_executor
+from utils.json_store import read_json, write_json_atomic
 
 PERMISSIONS_FILE = os.path.join("data", "permissions.json")
 _permissions_cache: dict[str, list[int]] | None = None
@@ -124,14 +124,13 @@ def _load_permissions() -> dict[str, list[int]]:
 
     if os.path.exists(target_file):
         try:
-            with open(target_file, "r", encoding="utf-8") as f:
-                raw_data = json.load(f)
-                _permissions_cache = {
-                    normalize_cog_name(k): [int(uid) for uid in v if str(uid).isdigit()]
-                    for k, v in raw_data.items()
-                    if isinstance(v, list)
-                }
-                return _permissions_cache
+            raw_data = read_json(target_file)
+            _permissions_cache = {
+                normalize_cog_name(k): [int(uid) for uid in v if str(uid).isdigit()]
+                for k, v in raw_data.items()
+                if isinstance(v, list)
+            }
+            return _permissions_cache
         except Exception as e:
             print(f"Failed to load {target_file}: {e}")
             _permissions_cache = {}
@@ -142,14 +141,12 @@ def _load_permissions() -> dict[str, list[int]]:
 
 
 def _save_permissions():
-    """Save the permissions cache to data/permissions.json."""
+    """Save the permissions cache to data/permissions.json atomically."""
     global _permissions_cache
     if _permissions_cache is None:
         return
     try:
-        os.makedirs(os.path.dirname(PERMISSIONS_FILE) or ".", exist_ok=True)
-        with open(PERMISSIONS_FILE, "w", encoding="utf-8") as f:
-            json.dump(_permissions_cache, f, indent=2)
+        write_json_atomic(PERMISSIONS_FILE, _permissions_cache)
     except Exception as e:
         print(f"Failed to save {PERMISSIONS_FILE}: {e}")
 

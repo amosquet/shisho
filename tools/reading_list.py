@@ -6,6 +6,8 @@ from datetime import datetime
 import os
 from google.genai import types
 
+from tools._common import get_cog, unpack_tool_args
+
 
 ADD_BOOK_TOOL = types.FunctionDeclaration(
     name="add_book",
@@ -163,14 +165,10 @@ DELETE_BOOK_TOOL = types.FunctionDeclaration(
 
 async def handle_add_book(bot, args: dict, user_id: str = None, context: dict | None = None, **kwargs) -> str:
     """Handler for the add_book AI tool."""
-    if isinstance(args, str) and isinstance(user_id, dict):
-        args, user_id = user_id, args
-    elif user_id is None and "user_id" in kwargs:
-        user_id = kwargs["user_id"]
-
-    reading_list_cog = bot.get_cog("ReadingList")
-    if not reading_list_cog:
-        return "Error: ReadingList cog is unavailable."
+    args, user_id = unpack_tool_args(args, user_id, kwargs)
+    reading_list_cog, err = get_cog(bot, "ReadingList")
+    if err:
+        return err
 
     title = str(args.get("title", "")).strip() if args else ""
     author = str(args.get("author", "")).strip() if args else ""
@@ -279,14 +277,10 @@ async def handle_add_book(bot, args: dict, user_id: str = None, context: dict | 
 
 async def handle_get_reading_list(bot, args: dict, user_id: str = None, context: dict | None = None, **kwargs) -> str:
     """Handler for the get_reading_list AI tool."""
-    if isinstance(args, str) and isinstance(user_id, dict):
-        args, user_id = user_id, args
-    elif user_id is None and "user_id" in kwargs:
-        user_id = kwargs["user_id"]
-
-    reading_list_cog = bot.get_cog("ReadingList")
-    if not reading_list_cog:
-        return "Error: ReadingList cog is unavailable."
+    args, user_id = unpack_tool_args(args, user_id, kwargs)
+    reading_list_cog, err = get_cog(bot, "ReadingList")
+    if err:
+        return err
     status_filter = str(args.get("status", "")).strip().lower() if args else ""
     all_books = await reading_list_cog.fetch_reading_list(user_id)
     if not all_books:
@@ -353,54 +347,38 @@ async def handle_get_reading_list(bot, args: dict, user_id: str = None, context:
 
 async def handle_update_book(bot, args: dict, user_id: str = None, context: dict | None = None, **kwargs) -> str:
     """Handler for the update_book AI tool."""
-    if isinstance(args, str) and isinstance(user_id, dict):
-        args, user_id = user_id, args
-    elif user_id is None and "user_id" in kwargs:
-        user_id = kwargs["user_id"]
-
-    reading_list_cog = bot.get_cog("ReadingList")
-    if not reading_list_cog:
-        return "Error: ReadingList cog is unavailable."
+    args, user_id = unpack_tool_args(args, user_id, kwargs)
+    reading_list_cog, err = get_cog(bot, "ReadingList")
+    if err:
+        return err
 
     query = str(args.get("query", args.get("book", args.get("title", "")))).strip() if args else ""
     if not query:
         return "Error: Book query (title, author, ISBN, or ID) is required."
 
-    update_data = {}
-    if "title" in args and args["title"] is not None:
-        update_data["title"] = args["title"]
-    if "author" in args and args["author"] is not None:
-        update_data["author"] = args["author"]
-    if "status" in args and args["status"] is not None:
-        update_data["status"] = args["status"]
-    if "start_date" in args and args["start_date"] is not None:
-        update_data["startDate"] = args["start_date"]
-    elif "startDate" in args and args["startDate"] is not None:
-        update_data["startDate"] = args["startDate"]
-    if "end_date" in args and args["end_date"] is not None:
-        update_data["endDate"] = args["end_date"]
-    elif "endDate" in args and args["endDate"] is not None:
-        update_data["endDate"] = args["endDate"]
-    if "completed" in args and args["completed"] is not None:
-        update_data["completed"] = args["completed"]
-    if "publish_date" in args and args["publish_date"] is not None:
-        update_data["publishDate"] = args["publish_date"]
-    elif "publishDate" in args and args["publishDate"] is not None:
-        update_data["publishDate"] = args["publishDate"]
-    if "description" in args and args["description"] is not None:
-        update_data["description"] = args["description"]
-    if "isbn" in args and args["isbn"] is not None:
-        update_data["isbn"] = args["isbn"]
-    if "current_page" in args and args["current_page"] is not None:
-        update_data["currentPage"] = args["current_page"]
-    elif "currentPage" in args and args["currentPage"] is not None:
-        update_data["currentPage"] = args["currentPage"]
-    if "total_pages" in args and args["total_pages"] is not None:
-        update_data["totalPages"] = args["total_pages"]
-    elif "totalPages" in args and args["totalPages"] is not None:
-        update_data["totalPages"] = args["totalPages"]
-    if "rating" in args and args["rating"] is not None:
-        update_data["rating"] = args["rating"]
+    update_data: dict = {}
+    field_map = (
+        ("title", "title"),
+        ("author", "author"),
+        ("status", "status"),
+        ("start_date", "startDate"),
+        ("startDate", "startDate"),
+        ("end_date", "endDate"),
+        ("endDate", "endDate"),
+        ("completed", "completed"),
+        ("publish_date", "publishDate"),
+        ("publishDate", "publishDate"),
+        ("description", "description"),
+        ("isbn", "isbn"),
+        ("current_page", "currentPage"),
+        ("currentPage", "currentPage"),
+        ("total_pages", "totalPages"),
+        ("totalPages", "totalPages"),
+        ("rating", "rating"),
+    )
+    for src, dst in field_map:
+        if src in args and args[src] is not None:
+            update_data[dst] = args[src]
 
     if not update_data:
         return "Error: No update parameters provided."
@@ -431,14 +409,10 @@ async def handle_update_book(bot, args: dict, user_id: str = None, context: dict
 
 async def handle_delete_book(bot, args: dict, user_id: str = None, context: dict | None = None, **kwargs) -> str:
     """Handler for the delete_book AI tool."""
-    if isinstance(args, str) and isinstance(user_id, dict):
-        args, user_id = user_id, args
-    elif user_id is None and "user_id" in kwargs:
-        user_id = kwargs["user_id"]
-
-    reading_list_cog = bot.get_cog("ReadingList")
-    if not reading_list_cog:
-        return "Error: ReadingList cog is unavailable."
+    args, user_id = unpack_tool_args(args, user_id, kwargs)
+    reading_list_cog, err = get_cog(bot, "ReadingList")
+    if err:
+        return err
     query = str(args.get("query", args.get("title", ""))).strip() if args else ""
     if not query:
         return "Error: Book title, ISBN, or ID is required."

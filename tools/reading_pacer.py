@@ -2,11 +2,10 @@
 tools/reading_pacer.py - AI Tool definitions and handlers for Reading Pacing Schedule Generation.
 """
 
-from datetime import datetime
-import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 from google.genai import types
 
+from tools._common import attach_out_file, safe_filename
 from utils.db import run_in_executor
 from utils import reading_pacer as pacer_utils
 
@@ -120,17 +119,8 @@ async def handle_generate_reading_plan(
     except Exception as e:
         return f"Error generating reading plan calendar file: {str(e)}"
 
-    safe_title = re.sub(r'[\\/*?:"<>| ]', "_", book_title).strip("_") or "book"
-    filename = f"{safe_title}_Reading_Plan.ics"
-
-    if context is not None and isinstance(context, dict):
-        if "out_files" not in context:
-            context["out_files"] = []
-        context["out_files"].append({
-            "filename": filename,
-            "bytes": ics_bytes,
-            "content_type": "text/calendar; charset=utf-8",
-        })
+    filename = f"{safe_filename(book_title, fallback='book')}_Reading_Plan.ics"
+    attach_out_file(context, filename, ics_bytes, content_type="text/calendar; charset=utf-8")
 
     # Format summary response
     dest_app = "Apple Reminders / Microsoft To-Do" if is_todos else "Apple Calendar / Google Calendar / Outlook"

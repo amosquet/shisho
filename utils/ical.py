@@ -28,6 +28,8 @@ from icalendar import (
     vText,
 )
 
+from utils.db import get_pb_field
+
 
 # Standard shorthand timezone mapping for convenient user inputs
 TIMEZONE_ALIASES: dict[str, str] = {
@@ -266,6 +268,207 @@ class ICalTodo:
 
 
 # =========================================================================
+# Shared Component Builders
+# =========================================================================
+
+def _normalize_dt(
+    val: Union[datetime, date],
+    *,
+    all_day: bool,
+    tz_name: Optional[str],
+    default_time: time = time(9, 0),
+) -> Union[datetime, date]:
+    """Normalize a date or datetime value for VEVENT/VTODO serialization."""
+    if all_day:
+        return val.date() if isinstance(val, datetime) else val
+    dt = val
+    if isinstance(dt, date) and not isinstance(dt, datetime):
+        dt = datetime.combine(dt, default_time)
+    if isinstance(dt, datetime) and dt.tzinfo is None and tz_name:
+        tz_obj = resolve_timezone(tz_name)
+        if tz_obj:
+            dt = dt.replace(tzinfo=tz_obj)
+    return dt
+
+
+def _apply_common_props(
+    comp: Union[Event, Todo],
+    item: Union[ICalEvent, ICalTodo],
+    now_utc: datetime,
+) -> None:
+    """Populate shared identification, audit, text, and classification properties."""
+    comp.add("uid", item.uid or f"{uuid.uuid4()}@shisho.local")
+    comp.add("dtstamp", now_utc)
+    comp.add("sequence", item.sequence)
+    comp.add("created", item.created or now_utc)
+    comp.add("last-modified", item.last_modified or now_utc)
+    comp.add("summary", item.summary)
+
+    if item.description:
+        comp.add("description", item.description)
+    if item.location:
+        comp.add("location", item.location)
+    if item.url:
+        comp.add("url", item.url)
+    if item.categories:
+        comp.add("categories", item.categories)
+    if item.status:
+        comp.add("status", item.status.upper())
+    if item.priority is not None:
+        comp.add("priority", int(item.priority))
+    if item.classification:
+        comp.add("class", item.classification.upper())
+
+
+def _attach_people(
+    comp: Union[Event, Todo],
+    organizer: Optional[ICalOrganizer],
+    attendees: Optional[List[ICalAttendee]],
+) -> None:
+    """Attach ORGANIZER and ATTENDEE properties to a VEVENT or VTODO component."""
+    if organizer:
+        org_addr = vCalAddress(f"MAILTO:{organizer.email.strip()}")
+        if organizer.name:
+            org_addr.params["CN"] = vText(organizer.name)
+        comp["organizer"] = org_addr
+
+    if attendees:
+        for att in attendees:
+            att_addr = vCalAddress(f"MAILTO:{att.email.strip()}")
+            if att.name:
+                att_addr.params["CN"] = vText(att.name)
+            if att.role:
+                att_addr.params["ROLE"] = vText(att.role.upper())
+            if att.partstat:
+                att_addr.params["PARTSTAT"] = vText(att.partstat.upper())
+            att_addr.params["RSVP"] = vText("TRUE" if att.rsvp else "FALSE")
+            if att.cutype:
+                att_addr.params["CUTYPE"] = vText(att.cutype.upper())
+            comp.add("attendee", att_addr, encode=0)
+
+
+def _build_rrule(r: RecurrenceRule) -> dict[str, Any]:
+    """Convert a RecurrenceRule dataclass into an icalendar RRULE dictionary."""
+    r_dict: dict[str, Any] = {"freq": r.freq.upper()}
+    if r.interval and r.interval > 1:
+        r_dict["interval"] = r.interval
+    if r.count:
+        r_dict["count"] = r.count
+    if r.until:
+        r_dict["until"] = r.until
+    if r.byday:
+        r_dict["byday"] = [d.upper() for d in r.byday]
+    if r.bymonthday:
+        r_dict["bymonthday"] = r.bymonthday
+    if r.bymonth:
+        r_dict["bymonth"] = r.bymonth
+    if r.byyearday:
+        r_dict["byyearday"] = r.byyearday
+    if r.byweekno:
+        r_dict["byweekno"] = r.byweekno
+    if r.bysetpos:
+        r_dict["bysetpos"] = r.bysetpos
+    if r.wkst:
+        r_dict["wkst"] = r.wkst.upper()
+    return r_dict
+
+
+def _attach_alarms(
+    comp: Union[Event, Todo],
+    alarms: Optional[List[ICalAlarm]],
+    *,
+    attach_default: bool,
+    default_description: str,
+    fallback_description: str,
+) -> None:
+    """Attach VALARM components (including repeat/duration/email summary) to a component."""
+    if alarms is None:
+        alarms_to_process = (
+            [ICalAlarm(trigger_minutes_before=15, description=default_description)]
+            if attach_default
+            else []
+        )
+    else:
+        alarms_to_process = alarms
+
+    for al in alarms_to_process:
+        alarm_comp = Alarm()
+        alarm_comp.add("action", al.action.upper())
+        alarm_comp.add("description", al.description or fallback_description)
+
+        if al.trigger_minutes_before is not None:
+            alarm_comp.add("trigger", timedelta(minutes=-abs(al.trigger_minutes_before)))
+        elif al.trigger_duration:
+            dur_str = al.trigger_duration.strip()
+            if not dur_str.startswith("-") and not dur_str.startswith("+"):
+                dur_str = f"-{dur_str}"
+            alarm_comp.add("trigger", vText(dur_str))
+        elif al.trigger_datetime:
+            alarm_comp.add("trigger", al.trigger_datetime)
+        else:
+            alarm_comp.add("trigger", timedelta(minutes=-15))
+
+        if al.repeat and al.duration:
+            alarm_comp.add("repeat", al.repeat)
+            alarm_comp.add("duration", vText(al.duration))
+
+        if al.summary and al.action.upper() == "EMAIL":
+            alarm_comp.add("summary", al.summary)
+
+        comp.add_component(alarm_comp)
+
+
+def _parse_recurrence_dict(
+    recurrence: Optional[Dict[str, Any]],
+    timezone: Optional[str],
+) -> Optional[RecurrenceRule]:
+    """Parse a recurrence mapping into a RecurrenceRule, or return None."""
+    if not (recurrence and recurrence.get("freq")):
+        return None
+    raw_byday = recurrence.get("byday")
+    if isinstance(raw_byday, list):
+        byday = raw_byday
+    elif raw_byday:
+        byday = [raw_byday]
+    else:
+        byday = None
+    return RecurrenceRule(
+        freq=recurrence["freq"],
+        interval=int(recurrence.get("interval", 1)),
+        count=int(recurrence["count"]) if recurrence.get("count") else None,
+        until=(
+            parse_datetime_flexible(recurrence["until"], default_tz=timezone)
+            if recurrence.get("until")
+            else None
+        ),
+        byday=byday,
+        bymonthday=recurrence.get("bymonthday"),
+        bymonth=recurrence.get("bymonth"),
+        bysetpos=recurrence.get("bysetpos"),
+        wkst=recurrence.get("wkst"),
+    )
+
+
+def _build_alarms_list(
+    alarm_minutes_before: Optional[int],
+    description: str,
+) -> Optional[List[ICalAlarm]]:
+    """Build an explicit alarms list from alarm_minutes_before (None keeps component default)."""
+    if alarm_minutes_before is None:
+        return None
+    if alarm_minutes_before > 0:
+        return [
+            ICalAlarm(
+                trigger_minutes_before=alarm_minutes_before,
+                description=description,
+            )
+        ]
+    if alarm_minutes_before == 0:
+        return []
+    return None
+
+
+# =========================================================================
 # Calendar Builder
 # =========================================================================
 
@@ -321,25 +524,15 @@ def build_ical_calendar(
 
     for ev in events_list:
         vevent = Event()
-
-        # Identification & audit
-        event_uid = ev.uid or f"{uuid.uuid4()}@shisho.local"
-        vevent.add("uid", event_uid)
-        vevent.add("dtstamp", now_utc)
-        vevent.add("sequence", ev.sequence)
-        vevent.add("created", ev.created or now_utc)
-        vevent.add("last-modified", ev.last_modified or now_utc)
-
-        # Summary / Title
-        vevent.add("summary", ev.summary)
+        _apply_common_props(vevent, ev, now_utc)
 
         # Start & End / Duration
         if ev.all_day:
-            start_date = ev.start.date() if isinstance(ev.start, datetime) else ev.start
+            start_date = _normalize_dt(ev.start, all_day=True, tz_name=ev.timezone)
             vevent.add("dtstart", start_date)
 
             if ev.end:
-                end_date = ev.end.date() if isinstance(ev.end, datetime) else ev.end
+                end_date = _normalize_dt(ev.end, all_day=True, tz_name=ev.timezone)
                 # RFC 5545 specifies DTEND for all-day events is exclusive
                 if end_date <= start_date:
                     end_date = start_date + timedelta(days=1)
@@ -348,57 +541,25 @@ def build_ical_calendar(
                 days = max(1, ev.duration_minutes // 1440)
                 vevent.add("dtend", start_date + timedelta(days=days))
             else:
-                # Default single all-day event ends next day
                 vevent.add("dtend", start_date + timedelta(days=1))
         else:
-            # Timed event
-            start_dt = ev.start
-            if isinstance(start_dt, date) and not isinstance(start_dt, datetime):
-                start_dt = datetime.combine(start_dt, time(9, 0))
-
-            # Apply timezone if start is naive and timezone specified
-            if isinstance(start_dt, datetime) and start_dt.tzinfo is None and ev.timezone:
-                tz_obj = resolve_timezone(ev.timezone)
-                if tz_obj:
-                    start_dt = start_dt.replace(tzinfo=tz_obj)
-
+            start_dt = _normalize_dt(
+                ev.start, all_day=False, tz_name=ev.timezone, default_time=time(9, 0)
+            )
             vevent.add("dtstart", start_dt)
 
             if ev.end:
-                end_dt = ev.end
-                if isinstance(end_dt, date) and not isinstance(end_dt, datetime):
-                    end_dt = datetime.combine(end_dt, time(10, 0))
-                if isinstance(end_dt, datetime) and end_dt.tzinfo is None and ev.timezone:
-                    tz_obj = resolve_timezone(ev.timezone)
-                    if tz_obj:
-                        end_dt = end_dt.replace(tzinfo=tz_obj)
+                end_dt = _normalize_dt(
+                    ev.end, all_day=False, tz_name=ev.timezone, default_time=time(10, 0)
+                )
                 vevent.add("dtend", end_dt)
             elif ev.duration_minutes is not None:
                 vevent.add("duration", timedelta(minutes=ev.duration_minutes))
-            else:
-                # Default 1 hour duration
-                if isinstance(start_dt, datetime):
-                    vevent.add("dtend", start_dt + timedelta(hours=1))
-
-        # Text and metadata
-        if ev.description:
-            vevent.add("description", ev.description)
-        if ev.location:
-            vevent.add("location", ev.location)
-        if ev.url:
-            vevent.add("url", ev.url)
-        if ev.categories:
-            vevent.add("categories", ev.categories)
+            elif isinstance(start_dt, datetime):
+                vevent.add("dtend", start_dt + timedelta(hours=1))
 
         if ev.geo:
             vevent.add("geo", ev.geo)
-
-        if ev.status:
-            vevent.add("status", ev.status.upper())
-        if ev.priority is not None:
-            vevent.add("priority", int(ev.priority))
-        if ev.classification:
-            vevent.add("class", ev.classification.upper())
         if ev.transparency:
             vevent.add("transp", ev.transparency.upper())
 
@@ -420,10 +581,9 @@ def build_ical_calendar(
             lon = loc_data.get("longitude")
             radius = loc_data.get("radius", 100)
             if lat is not None and lon is not None:
-                uri = f"geo:{lat},{lon}"
                 vevent.add(
                     "x-apple-structured-location",
-                    uri,
+                    f"geo:{lat},{lon}",
                     parameters={
                         "VALUE": "URI",
                         "X-ADDRESS": title,
@@ -432,253 +592,63 @@ def build_ical_calendar(
                     },
                 )
 
-        # Organizer
-        if ev.organizer:
-            org_addr = vCalAddress(f"MAILTO:{ev.organizer.email.strip()}")
-            if ev.organizer.name:
-                org_addr.params["CN"] = vText(ev.organizer.name)
-            vevent["organizer"] = org_addr
+        _attach_people(vevent, ev.organizer, ev.attendees)
 
-        # Attendees
-        if ev.attendees:
-            for att in ev.attendees:
-                att_addr = vCalAddress(f"MAILTO:{att.email.strip()}")
-                if att.name:
-                    att_addr.params["CN"] = vText(att.name)
-                if att.role:
-                    att_addr.params["ROLE"] = vText(att.role.upper())
-                if att.partstat:
-                    att_addr.params["PARTSTAT"] = vText(att.partstat.upper())
-                att_addr.params["RSVP"] = vText("TRUE" if att.rsvp else "FALSE")
-                if att.cutype:
-                    att_addr.params["CUTYPE"] = vText(att.cutype.upper())
-                vevent.add("attendee", att_addr, encode=0)
-
-        # Recurrence (RRULE)
         if ev.recurrence:
-            r = ev.recurrence
-            r_dict: dict[str, Any] = {"freq": r.freq.upper()}
-            if r.interval and r.interval > 1:
-                r_dict["interval"] = r.interval
-            if r.count:
-                r_dict["count"] = r.count
-            if r.until:
-                r_dict["until"] = r.until
-            if r.byday:
-                r_dict["byday"] = [d.upper() for d in r.byday]
-            if r.bymonthday:
-                r_dict["bymonthday"] = r.bymonthday
-            if r.bymonth:
-                r_dict["bymonth"] = r.bymonth
-            if r.byyearday:
-                r_dict["byyearday"] = r.byyearday
-            if r.byweekno:
-                r_dict["byweekno"] = r.byweekno
-            if r.bysetpos:
-                r_dict["bysetpos"] = r.bysetpos
-            if r.wkst:
-                r_dict["wkst"] = r.wkst.upper()
-            vevent.add("rrule", r_dict)
+            vevent.add("rrule", _build_rrule(ev.recurrence))
 
-        # Exception Dates (EXDATE)
         if ev.exdates:
             for ex in ev.exdates:
                 vevent.add("exdate", ex)
 
-        # Alarms (VALARM)
-        # Default policy:
-        # - If alarms is None and not all_day -> default 15-minute display popup
-        # - If alarms is None and all_day -> no alarm (as per user configuration)
-        # - If alarms is provided (list) -> use specified alarms (empty list [] means none)
-        alarms_to_process: List[ICalAlarm] = []
-        if ev.alarms is None:
-            if not ev.all_day:
-                alarms_to_process = [
-                    ICalAlarm(
-                        trigger_minutes_before=15,
-                        description=f"Reminder: {ev.summary}",
-                    )
-                ]
-        else:
-            alarms_to_process = ev.alarms
-
-        for al in alarms_to_process:
-            alarm_comp = Alarm()
-            alarm_comp.add("action", al.action.upper())
-            alarm_comp.add("description", al.description or f"Reminder: {ev.summary}")
-
-            if al.trigger_minutes_before is not None:
-                alarm_comp.add("trigger", timedelta(minutes=-abs(al.trigger_minutes_before)))
-            elif al.trigger_duration:
-                # Custom duration string e.g. "-PT30M"
-                dur_str = al.trigger_duration.strip()
-                if not dur_str.startswith("-") and not dur_str.startswith("+"):
-                    dur_str = f"-{dur_str}"
-                alarm_comp.add("trigger", vText(dur_str))
-            elif al.trigger_datetime:
-                alarm_comp.add("trigger", al.trigger_datetime)
-            else:
-                alarm_comp.add("trigger", timedelta(minutes=-15))
-
-            if al.repeat and al.duration:
-                alarm_comp.add("repeat", al.repeat)
-                alarm_comp.add("duration", vText(al.duration))
-
-            if al.summary and al.action.upper() == "EMAIL":
-                alarm_comp.add("summary", al.summary)
-
-            vevent.add_component(alarm_comp)
+        _attach_alarms(
+            vevent,
+            ev.alarms,
+            attach_default=not ev.all_day,
+            default_description=f"Reminder: {ev.summary}",
+            fallback_description=f"Reminder: {ev.summary}",
+        )
 
         cal.add_component(vevent)
 
     # Process VTODO components
     for td in todos_list:
         vtodo = Todo()
+        _apply_common_props(vtodo, td, now_utc)
 
-        # Identification & audit
-        todo_uid = td.uid or f"{uuid.uuid4()}@shisho.local"
-        vtodo.add("uid", todo_uid)
-        vtodo.add("dtstamp", now_utc)
-        vtodo.add("sequence", td.sequence)
-        vtodo.add("created", td.created or now_utc)
-        vtodo.add("last-modified", td.last_modified or now_utc)
-
-        # Summary / Title
-        vtodo.add("summary", td.summary)
-
-        # Due date / deadline
         if td.due:
-            if td.all_day:
-                due_date = td.due.date() if isinstance(td.due, datetime) else td.due
-                vtodo.add("due", due_date)
-            else:
-                due_dt = td.due
-                if isinstance(due_dt, date) and not isinstance(due_dt, datetime):
-                    due_dt = datetime.combine(due_dt, time(17, 0))
-                if isinstance(due_dt, datetime) and due_dt.tzinfo is None and td.timezone:
-                    tz_obj = resolve_timezone(td.timezone)
-                    if tz_obj:
-                        due_dt = due_dt.replace(tzinfo=tz_obj)
-                vtodo.add("due", due_dt)
-
-        # Start date
+            vtodo.add(
+                "due",
+                _normalize_dt(
+                    td.due, all_day=td.all_day, tz_name=td.timezone, default_time=time(17, 0)
+                ),
+            )
         if td.start:
-            if td.all_day:
-                start_date = td.start.date() if isinstance(td.start, datetime) else td.start
-                vtodo.add("dtstart", start_date)
-            else:
-                start_dt = td.start
-                if isinstance(start_dt, date) and not isinstance(start_dt, datetime):
-                    start_dt = datetime.combine(start_dt, time(9, 0))
-                if isinstance(start_dt, datetime) and start_dt.tzinfo is None and td.timezone:
-                    tz_obj = resolve_timezone(td.timezone)
-                    if tz_obj:
-                        start_dt = start_dt.replace(tzinfo=tz_obj)
-                vtodo.add("dtstart", start_dt)
-
+            vtodo.add(
+                "dtstart",
+                _normalize_dt(
+                    td.start, all_day=td.all_day, tz_name=td.timezone, default_time=time(9, 0)
+                ),
+            )
         if td.duration_minutes is not None:
             vtodo.add("duration", timedelta(minutes=td.duration_minutes))
-
-        # Text and metadata
-        if td.description:
-            vtodo.add("description", td.description)
-        if td.location:
-            vtodo.add("location", td.location)
-        if td.url:
-            vtodo.add("url", td.url)
-        if td.categories:
-            vtodo.add("categories", td.categories)
-
-        if td.status:
-            vtodo.add("status", td.status.upper())
         if td.completed:
             vtodo.add("completed", td.completed)
         if td.percent_complete is not None:
             vtodo.add("percent-complete", int(td.percent_complete))
-        if td.priority is not None:
-            vtodo.add("priority", int(td.priority))
-        if td.classification:
-            vtodo.add("class", td.classification.upper())
 
-        # Organizer
-        if td.organizer:
-            org_addr = vCalAddress(f"MAILTO:{td.organizer.email.strip()}")
-            if td.organizer.name:
-                org_addr.params["CN"] = vText(td.organizer.name)
-            vtodo["organizer"] = org_addr
+        _attach_people(vtodo, td.organizer, td.attendees)
 
-        # Attendees
-        if td.attendees:
-            for att in td.attendees:
-                att_addr = vCalAddress(f"MAILTO:{att.email.strip()}")
-                if att.name:
-                    att_addr.params["CN"] = vText(att.name)
-                if att.role:
-                    att_addr.params["ROLE"] = vText(att.role.upper())
-                if att.partstat:
-                    att_addr.params["PARTSTAT"] = vText(att.partstat.upper())
-                att_addr.params["RSVP"] = vText("TRUE" if att.rsvp else "FALSE")
-                if att.cutype:
-                    att_addr.params["CUTYPE"] = vText(att.cutype.upper())
-                vtodo.add("attendee", att_addr, encode=0)
-
-        # Recurrence (RRULE)
         if td.recurrence:
-            r = td.recurrence
-            r_dict: dict[str, Any] = {"freq": r.freq.upper()}
-            if r.interval and r.interval > 1:
-                r_dict["interval"] = r.interval
-            if r.count:
-                r_dict["count"] = r.count
-            if r.until:
-                r_dict["until"] = r.until
-            if r.byday:
-                r_dict["byday"] = [d.upper() for d in r.byday]
-            if r.bymonthday:
-                r_dict["bymonthday"] = r.bymonthday
-            if r.bymonth:
-                r_dict["bymonth"] = r.bymonth
-            if r.byyearday:
-                r_dict["byyearday"] = r.byyearday
-            if r.byweekno:
-                r_dict["byweekno"] = r.byweekno
-            if r.bysetpos:
-                r_dict["bysetpos"] = r.bysetpos
-            if r.wkst:
-                r_dict["wkst"] = r.wkst.upper()
-            vtodo.add("rrule", r_dict)
+            vtodo.add("rrule", _build_rrule(td.recurrence))
 
-        # Alarms (VALARM)
-        alarms_to_process: List[ICalAlarm] = []
-        if td.alarms is None:
-            if td.due and not td.all_day:
-                alarms_to_process = [
-                    ICalAlarm(
-                        trigger_minutes_before=15,
-                        description=f"Task Due: {td.summary}",
-                    )
-                ]
-        else:
-            alarms_to_process = td.alarms
-
-        for al in alarms_to_process:
-            alarm_comp = Alarm()
-            alarm_comp.add("action", al.action.upper())
-            alarm_comp.add("description", al.description or f"Task Reminder: {td.summary}")
-
-            if al.trigger_minutes_before is not None:
-                alarm_comp.add("trigger", timedelta(minutes=-abs(al.trigger_minutes_before)))
-            elif al.trigger_duration:
-                dur_str = al.trigger_duration.strip()
-                if not dur_str.startswith("-") and not dur_str.startswith("+"):
-                    dur_str = f"-{dur_str}"
-                alarm_comp.add("trigger", vText(dur_str))
-            elif al.trigger_datetime:
-                alarm_comp.add("trigger", al.trigger_datetime)
-            else:
-                alarm_comp.add("trigger", timedelta(minutes=-15))
-
-            vtodo.add_component(alarm_comp)
+        _attach_alarms(
+            vtodo,
+            td.alarms,
+            attach_default=bool(td.due and not td.all_day),
+            default_description=f"Task Due: {td.summary}",
+            fallback_description=f"Task Reminder: {td.summary}",
+        )
 
         cal.add_component(vtodo)
 
@@ -733,33 +703,8 @@ def create_single_event_ics(
             name=organizer.get("name"),
         )
 
-    # Recurrence parsing
-    recurrence_obj: Optional[RecurrenceRule] = None
-    if recurrence and recurrence.get("freq"):
-        recurrence_obj = RecurrenceRule(
-            freq=recurrence["freq"],
-            interval=int(recurrence.get("interval", 1)),
-            count=int(recurrence["count"]) if recurrence.get("count") else None,
-            until=parse_datetime_flexible(recurrence["until"], default_tz=timezone) if recurrence.get("until") else None,
-            byday=recurrence.get("byday") if isinstance(recurrence.get("byday"), list) else ([recurrence["byday"]] if recurrence.get("byday") else None),
-            bymonthday=recurrence.get("bymonthday"),
-            bymonth=recurrence.get("bymonth"),
-            bysetpos=recurrence.get("bysetpos"),
-            wkst=recurrence.get("wkst"),
-        )
-
-    # Alarm handling
-    alarms: Optional[List[ICalAlarm]] = None
-    if alarm_minutes_before is not None:
-        if alarm_minutes_before > 0:
-            alarms = [
-                ICalAlarm(
-                    trigger_minutes_before=alarm_minutes_before,
-                    description=f"Reminder: {summary}",
-                )
-            ]
-        elif alarm_minutes_before == 0:
-            alarms = []  # No alarm requested
+    recurrence_obj = _parse_recurrence_dict(recurrence, timezone)
+    alarms = _build_alarms_list(alarm_minutes_before, f"Reminder: {summary}")
 
     event = ICalEvent(
         summary=summary,
@@ -792,10 +737,10 @@ def reminders_to_ical_events(
     events: List[ICalEvent] = []
 
     for record in records:
-        r_id = getattr(record, "id", "") or (record.get("id", "") if isinstance(record, dict) else "")
-        r_text = getattr(record, "reminder_text", "") or (record.get("reminder_text", "") if isinstance(record, dict) else "Reminder")
-        r_time = getattr(record, "remind_at", None) or (record.get("remind_at", None) if isinstance(record, dict) else None)
-        r_sent = getattr(record, "is_sent", False) or (record.get("is_sent", False) if isinstance(record, dict) else False)
+        r_id = get_pb_field(record, "id", "")
+        r_text = get_pb_field(record, "reminder_text", "Reminder")
+        r_time = get_pb_field(record, "remind_at", None)
+        r_sent = get_pb_field(record, "is_sent", False)
 
         if not r_time:
             continue
@@ -852,31 +797,8 @@ def create_single_todo_ics(
     parsed_due = parse_datetime_flexible(due, default_tz=timezone) if due else None
     parsed_start = parse_datetime_flexible(start, default_tz=timezone) if start else None
 
-    recurrence_obj: Optional[RecurrenceRule] = None
-    if recurrence and recurrence.get("freq"):
-        recurrence_obj = RecurrenceRule(
-            freq=recurrence["freq"],
-            interval=int(recurrence.get("interval", 1)),
-            count=int(recurrence["count"]) if recurrence.get("count") else None,
-            until=parse_datetime_flexible(recurrence["until"], default_tz=timezone) if recurrence.get("until") else None,
-            byday=recurrence.get("byday") if isinstance(recurrence.get("byday"), list) else ([recurrence["byday"]] if recurrence.get("byday") else None),
-            bymonthday=recurrence.get("bymonthday"),
-            bymonth=recurrence.get("bymonth"),
-            bysetpos=recurrence.get("bysetpos"),
-            wkst=recurrence.get("wkst"),
-        )
-
-    alarms: Optional[List[ICalAlarm]] = None
-    if alarm_minutes_before is not None:
-        if alarm_minutes_before > 0:
-            alarms = [
-                ICalAlarm(
-                    trigger_minutes_before=alarm_minutes_before,
-                    description=f"Task Due: {summary}",
-                )
-            ]
-        elif alarm_minutes_before == 0:
-            alarms = []
+    recurrence_obj = _parse_recurrence_dict(recurrence, timezone)
+    alarms = _build_alarms_list(alarm_minutes_before, f"Task Due: {summary}")
 
     todo = ICalTodo(
         summary=summary,
@@ -908,10 +830,10 @@ def reminders_to_ical_todos(
     todos: List[ICalTodo] = []
 
     for record in records:
-        r_id = getattr(record, "id", "") or (record.get("id", "") if isinstance(record, dict) else "")
-        r_text = getattr(record, "reminder_text", "") or (record.get("reminder_text", "") if isinstance(record, dict) else "Task")
-        r_time = getattr(record, "remind_at", None) or (record.get("remind_at", None) if isinstance(record, dict) else None)
-        r_sent = getattr(record, "is_sent", False) or (record.get("is_sent", False) if isinstance(record, dict) else False)
+        r_id = get_pb_field(record, "id", "")
+        r_text = get_pb_field(record, "reminder_text", "Task")
+        r_time = get_pb_field(record, "remind_at", None)
+        r_sent = get_pb_field(record, "is_sent", False)
 
         parsed_dt = None
         if r_time:

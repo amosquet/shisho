@@ -76,6 +76,28 @@ def get_excel_dir() -> Path:
     return excel_dir
 
 
+def _validate_jailed_target(
+    target: Path,
+    base_dir: Path,
+    filename: str,
+    *,
+    check_suffix: bool = True,
+) -> None:
+    """Enforce storage-jail containment, non-root target, and .xlsx suffix."""
+    try:
+        target.relative_to(base_dir)
+    except ValueError:
+        raise PermissionError(
+            f"Access Denied: Path '{filename}' escapes the Excel storage directory."
+        )
+    if target == base_dir:
+        raise ValueError("Target path cannot be the Excel root directory itself.")
+    if check_suffix and target.suffix.lower() != ".xlsx":
+        raise ValueError(
+            f"Invalid file extension '{target.suffix}'. Only '.xlsx' files are supported."
+        )
+
+
 def resolve_excel_path(
     filename: str,
     allow_nonexistent: bool = False,
@@ -121,19 +143,7 @@ def resolve_excel_path(
     p = Path(clean)
     if p.is_absolute():
         target = p.resolve()
-        # Enforce jailing constraint
-        try:
-            target.relative_to(base_dir)
-        except ValueError:
-            raise PermissionError(
-                f"Access Denied: Path '{filename}' escapes the Excel storage directory."
-            )
-        if target == base_dir:
-            raise ValueError("Target path cannot be the Excel root directory itself.")
-        if target.suffix.lower() != ".xlsx":
-            raise ValueError(
-                f"Invalid file extension '{target.suffix}'. Only '.xlsx' files are supported."
-            )
+        _validate_jailed_target(target, base_dir, filename)
     else:
         # Normalize relative path
         norm = clean.replace("\\", "/").strip("/")
@@ -151,14 +161,7 @@ def resolve_excel_path(
             )
 
         target = (base_dir / candidate).resolve()
-        try:
-            target.relative_to(base_dir)
-        except ValueError:
-            raise PermissionError(
-                f"Access Denied: Path '{filename}' escapes the Excel storage directory."
-            )
-        if target == base_dir:
-            raise ValueError("Target path cannot be the Excel root directory itself.")
+        _validate_jailed_target(target, base_dir, filename, check_suffix=False)
 
     if not allow_nonexistent and not target.exists():
         raise FileNotFoundError(f"Excel file not found: '{filename}'")
@@ -193,6 +196,28 @@ def open_workbook(
             wb.close()
     else:
         raise TypeError(f"Expected Workbook, str, or Path, got {type(wb_or_file).__name__}")
+
+
+@contextmanager
+def open_worksheet(
+    target: Worksheet | Workbook | str | Path,
+    sheet_name: str | None = None,
+    save_on_exit: bool = False,
+    data_only: bool = False,
+) -> Generator[Worksheet]:
+    """
+    Context manager yielding a Worksheet from a Worksheet, Workbook, or file path.
+    Automatically saves and closes when `target` is a file path and `save_on_exit` is True.
+    """
+    if isinstance(target, Worksheet):
+        yield target
+    elif isinstance(target, (Workbook, str, Path)):
+        with open_workbook(target, save_on_exit=save_on_exit, data_only=data_only) as (wb, _):
+            yield get_sheet(wb, sheet_name)
+    else:
+        raise TypeError(
+            f"Expected Worksheet, Workbook, str, or Path, got {type(target).__name__}"
+        )
 
 
 def get_sheet(wb: Workbook, sheet_name: str | None = None) -> Worksheet:
@@ -399,22 +424,8 @@ def write_cell(
     if not COORD_RE.match(clean_coord):
         raise ValueError(f"Invalid cell coordinate: '{coordinate}'. Expected format like 'A1', 'C10'.")
 
-    if isinstance(target, (str, Path)):
-        wb = load_workbook(target, data_only=False)
-        try:
-            ws = get_sheet(wb, sheet_name)
-            cell = _write_cell_internal(ws, clean_coord, value)
-            save_workbook(wb, target)
-            return cell
-        finally:
-            wb.close()
-    elif isinstance(target, openpyxl.Workbook):
-        ws = get_sheet(target, sheet_name)
+    with open_worksheet(target, sheet_name=sheet_name, save_on_exit=True, data_only=False) as ws:
         return _write_cell_internal(ws, clean_coord, value)
-    elif isinstance(target, Worksheet):
-        return _write_cell_internal(target, clean_coord, value)
-    else:
-        raise TypeError(f"Expected Worksheet, Workbook, str, or Path, got {type(target).__name__}")
 
 
 def _write_cell_internal(ws: Worksheet, clean_coord: str, value: Any) -> Cell:
@@ -455,22 +466,8 @@ def write_range(
 
     start_row, start_col = coordinate_to_tuple(clean_start)
 
-    if isinstance(target, (str, Path)):
-        wb = load_workbook(target, data_only=False)
-        try:
-            ws = get_sheet(wb, sheet_name)
-            cells_written = _write_range_internal(ws, start_row, start_col, rows)
-            save_workbook(wb, target)
-            return cells_written
-        finally:
-            wb.close()
-    elif isinstance(target, openpyxl.Workbook):
-        ws = get_sheet(target, sheet_name)
+    with open_worksheet(target, sheet_name=sheet_name, save_on_exit=True, data_only=False) as ws:
         return _write_range_internal(ws, start_row, start_col, rows)
-    elif isinstance(target, Worksheet):
-        return _write_range_internal(target, start_row, start_col, rows)
-    else:
-        raise TypeError(f"Expected Worksheet, Workbook, str, or Path, got {type(target).__name__}")
 
 
 def _write_range_internal(
@@ -501,22 +498,8 @@ def clear_cells(
     Returns:
         Total count of cells cleared.
     """
-    if isinstance(wb_or_file, (str, Path)):
-        wb = load_workbook(wb_or_file, data_only=False)
-        try:
-            ws = get_sheet(wb, sheet_name)
-            count = _clear_cells_internal(ws, target)
-            save_workbook(wb, wb_or_file)
-            return count
-        finally:
-            wb.close()
-    elif isinstance(wb_or_file, openpyxl.Workbook):
-        ws = get_sheet(wb_or_file, sheet_name)
+    with open_worksheet(wb_or_file, sheet_name=sheet_name, save_on_exit=True, data_only=False) as ws:
         return _clear_cells_internal(ws, target)
-    elif isinstance(wb_or_file, Worksheet):
-        return _clear_cells_internal(wb_or_file, target)
-    else:
-        raise TypeError(f"Expected Worksheet, Workbook, str, or Path, got {type(wb_or_file).__name__}")
 
 
 def clear_range(
@@ -762,13 +745,14 @@ def manage_sheet(
     """
     High-level sheet management dispatcher for AI tools layer:
     Actions: 'list', 'add', 'rename', 'delete', 'set_active'.
-    Returns structured status dictionary.
+    Performs each action in a single workbook open/close cycle and returns
+    a structured status dictionary.
     """
     clean_action = str(action or "").strip().lower()
 
     if clean_action == "list":
-        sheets = list_sheets(filename)
-        with open_workbook(filename) as (wb, _):
+        with open_workbook(filename, save_on_exit=False) as (wb, _):
+            sheets = list(wb.sheetnames)
             active_sheet = wb.active.title if wb.active else (sheets[0] if sheets else None)
         return {
             "action": "list",
@@ -778,11 +762,13 @@ def manage_sheet(
             "total_sheets": len(sheets),
         }
 
-    elif clean_action == "add":
+    if clean_action == "add":
         if not sheet_name:
             raise ValueError("Parameter 'sheet_name' is required for action 'add'.")
-        add_sheet(filename, title=sheet_name)
-        sheets = list_sheets(filename)
+        with open_workbook(filename, save_on_exit=True) as (wb, _):
+            clean_title = validate_sheet_title(sheet_name, existing_sheets=wb.sheetnames)
+            wb.create_sheet(title=clean_title)
+            sheets = list(wb.sheetnames)
         return {
             "action": "add",
             "filename": filename,
@@ -791,11 +777,20 @@ def manage_sheet(
             "message": f"Added worksheet '{sheet_name}'.",
         }
 
-    elif clean_action == "rename":
+    if clean_action == "rename":
         if not sheet_name or not new_name:
             raise ValueError("Parameters 'sheet_name' (old) and 'new_name' are required for action 'rename'.")
-        rename_sheet(filename, old_title=sheet_name, new_title=new_name)
-        sheets = list_sheets(filename)
+        with open_workbook(filename, save_on_exit=True) as (wb, _):
+            ws = get_sheet(wb, sheet_name)
+            clean_new = validate_sheet_title(
+                new_name,
+                existing_sheets=wb.sheetnames,
+                current_title=ws.title,
+            )
+            if ws.title.lower() == clean_new.lower() and ws.title != clean_new:
+                ws.title = f"__tmp_ren_{int(time.time() * 1000)}__"
+            ws.title = clean_new
+            sheets = list(wb.sheetnames)
         return {
             "action": "rename",
             "filename": filename,
@@ -805,12 +800,20 @@ def manage_sheet(
             "message": f"Renamed worksheet '{sheet_name}' to '{new_name}'.",
         }
 
-    elif clean_action == "delete":
+    if clean_action == "delete":
         if not sheet_name:
             raise ValueError("Parameter 'sheet_name' is required for action 'delete'.")
-        delete_sheet(filename, title=sheet_name)
-        sheets = list_sheets(filename)
-        with open_workbook(filename) as (wb, _):
+        with open_workbook(filename, save_on_exit=True) as (wb, _):
+            if len(wb.sheetnames) <= 1:
+                raise ValueError(
+                    "Cannot delete the only sheet in a workbook. Excel workbooks must contain at least one sheet."
+                )
+            ws = get_sheet(wb, sheet_name)
+            was_active = wb.active == ws
+            wb.remove(ws)
+            if (was_active or wb.active is None) and wb.worksheets:
+                wb.active = wb.worksheets[0]
+            sheets = list(wb.sheetnames)
             active_sheet = wb.active.title if wb.active else (sheets[0] if sheets else None)
         return {
             "action": "delete",
@@ -821,21 +824,23 @@ def manage_sheet(
             "message": f"Deleted worksheet '{sheet_name}'.",
         }
 
-    elif clean_action == "set_active":
+    if clean_action == "set_active":
         if not sheet_name:
             raise ValueError("Parameter 'sheet_name' is required for action 'set_active'.")
-        ws = set_active_sheet(filename, title=sheet_name)
+        with open_workbook(filename, save_on_exit=True) as (wb, _):
+            ws = get_sheet(wb, sheet_name)
+            wb.active = ws
+            active_title = ws.title
         return {
             "action": "set_active",
             "filename": filename,
-            "active_sheet": ws.title,
-            "message": f"Set active worksheet to '{ws.title}'.",
+            "active_sheet": active_title,
+            "message": f"Set active worksheet to '{active_title}'.",
         }
 
-    else:
-        raise ValueError(
-            f"Unknown sheet action '{action}'. Valid actions: 'list', 'add', 'rename', 'delete', 'set_active'."
-        )
+    raise ValueError(
+        f"Unknown sheet action '{action}'. Valid actions: 'list', 'add', 'rename', 'delete', 'set_active'."
+    )
 
 
 # =========================================================================
@@ -1069,12 +1074,12 @@ def format_markdown_table(
     if num_cols == 0:
         return "*(empty table)*"
 
-    # Pad ragged rows to uniform column count
+    # Pad or trim ragged rows in-place to uniform column count
     for r in clean_rows:
         if len(r) < num_cols:
             r.extend([""] * (num_cols - len(r)))
         elif len(r) > num_cols:
-            r = r[:num_cols]
+            del r[num_cols:]
 
     # Calculate column widths (minimum width 1)
     col_widths = [1] * num_cols
@@ -1138,7 +1143,7 @@ def format_markdown_table(
         trunc_msg = f"*... [truncated for Discord display: showing {displayed_rows} of {len(clean_rows)} rows]*"
 
         if current_char_count + len(row_line) + 1 + len(trunc_msg) + 1 > budget:
-            lines.append(f"*... [truncated for Discord display: showing {displayed_rows} of {len(clean_rows)} rows]*")
+            lines.append(trunc_msg)
             break
 
         lines.append(row_line)

@@ -2,42 +2,15 @@
 tools/anki.py - AI Tool definitions and handlers for Anki flashcards (.apkg) generation and Obsidian vault integration.
 """
 
-import io
 import json
 import os
-import re
 from typing import Any, Dict, List, Optional
-import discord
 from google.genai import types
 
+from tools._common import attach_out_file, is_bot_owner, safe_filename
 from utils.db import run_in_executor
 from utils import anki as anki_utils
 from utils import obsidian as vault_utils
-
-
-async def _is_bot_owner(bot, user_id: str) -> bool:
-    """Checks if the user ID belongs to the bot owner."""
-    if not user_id:
-        return False
-
-    owner_id_env = os.getenv("OWNER_ID")
-    if owner_id_env and str(user_id).strip() == owner_id_env.strip():
-        return True
-
-    try:
-        uid_int = int(user_id)
-        if hasattr(bot, "is_owner"):
-            obj = discord.Object(id=uid_int)
-            if await bot.is_owner(obj):
-                return True
-        if getattr(bot, "owner_id", None) == uid_int:
-            return True
-        if getattr(bot, "owner_ids", None) and uid_int in bot.owner_ids:
-            return True
-    except Exception:
-        pass
-
-    return False
 
 
 # =========================================================================
@@ -187,25 +160,17 @@ async def handle_create_anki_deck(
         return f"Error creating Anki package: {str(e)}"
 
     # 2. Register output file in execution context for Discord attachment
-    safe_filename = re.sub(r'[\\/*?:"<>| ]', "_", deck_name).strip("_") or "flashcards"
-    apkg_filename = f"{safe_filename}.apkg"
-
-    if context is not None and isinstance(context, dict):
-        if "out_files" not in context:
-            context["out_files"] = []
-        context["out_files"].append({
-            "filename": apkg_filename,
-            "bytes": apkg_bytes,
-            "content_type": "application/octet-stream",
-        })
+    clean_name = safe_filename(deck_name, fallback="flashcards")
+    apkg_filename = f"{clean_name}.apkg"
+    attach_out_file(context, apkg_filename, apkg_bytes, content_type="application/octet-stream")
 
     # 3. Handle saving to Obsidian Vault if requested
     vault_status_msg = ""
     if save_to_vault:
-        is_owner = await _is_bot_owner(bot, user_id)
+        is_owner = await is_bot_owner(bot, user_id)
         if is_owner:
             try:
-                target_vault_path = vault_path or f"Flashcards/{safe_filename}.md"
+                target_vault_path = vault_path or f"Flashcards/{clean_name}.md"
                 md_content = anki_utils.format_cards_for_obsidian(
                     deck_name=deck_name,
                     cards=parsed_cards,
@@ -253,7 +218,7 @@ async def handle_vault_export_anki_deck(
     Handler for vault_export_anki_deck AI tool.
     Extracts cards from an Obsidian note and generates .apkg.
     """
-    if not await _is_bot_owner(bot, user_id):
+    if not await is_bot_owner(bot, user_id):
         return "Permission Denied: Only the bot owner is permitted to access the Obsidian vault."
 
     path = str(args.get("path") or "").strip()
@@ -286,17 +251,8 @@ async def handle_vault_export_anki_deck(
             description=f"Exported from Obsidian vault note: {note_data['path']}",
         )
 
-        safe_filename = re.sub(r'[\\/*?:"<>| ]', "_", deck_name).strip("_") or "flashcards"
-        apkg_filename = f"{safe_filename}.apkg"
-
-        if context is not None and isinstance(context, dict):
-            if "out_files" not in context:
-                context["out_files"] = []
-            context["out_files"].append({
-                "filename": apkg_filename,
-                "bytes": apkg_bytes,
-                "content_type": "application/octet-stream",
-            })
+        apkg_filename = f"{safe_filename(deck_name, fallback='flashcards')}.apkg"
+        attach_out_file(context, apkg_filename, apkg_bytes, content_type="application/octet-stream")
 
         return (
             f"Successfully exported **{len(parsed_cards)} flashcard(s)** from `{note_data['path']}` "

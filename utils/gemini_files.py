@@ -9,13 +9,14 @@ file retention policy with a 44-hour safety expiration margin.
 import asyncio
 import hashlib
 import io
-import json
 import os
 import time
 from typing import Any, Optional
 
 from google.genai import types
 import sentry_sdk
+
+from utils.json_store import read_json, write_json_atomic
 
 DEFAULT_STAGING_THRESHOLD_BYTES = 2 * 1024 * 1024  # 2 MB
 MAX_INLINE_PAYLOAD_BYTES = 20 * 1024 * 1024        # 20 MB (Gemini inline limit)
@@ -36,24 +37,17 @@ class GeminiFileCache:
     def _load(self) -> None:
         if os.path.exists(self.cache_path):
             try:
-                with open(self.cache_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        self._cache = data
-                        self.prune()
+                data = read_json(self.cache_path)
+                if isinstance(data, dict):
+                    self._cache = data
+                    self.prune()
             except Exception as e:
                 print(f"[GeminiFileCache] Failed to load cache from {self.cache_path}: {e}")
                 self._cache = {}
 
     def _save(self) -> None:
         try:
-            data_dir = os.path.dirname(self.cache_path)
-            if data_dir:
-                os.makedirs(data_dir, exist_ok=True)
-            tmp_path = f"{self.cache_path}.tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(self._cache, f, indent=2)
-            os.replace(tmp_path, self.cache_path)
+            write_json_atomic(self.cache_path, self._cache)
         except Exception as e:
             print(f"[GeminiFileCache] Failed to save cache to {self.cache_path}: {e}")
 

@@ -5,7 +5,6 @@ retry logic with exponential backoff, and Sentry error reporting.
 """
 
 import asyncio
-import json
 import os
 import re
 import sys
@@ -15,6 +14,8 @@ from typing import Any, Optional
 from google import genai
 from google.genai import errors, types
 import sentry_sdk
+
+from utils.json_store import read_json, write_json_atomic
 
 # Shared Model Constant
 DEFAULT_GEMINI_MODEL = "gemini-3.7-flash"
@@ -98,11 +99,10 @@ def get_gemini_model(model: Optional[str] = None, config_path: str = CONFIG_PATH
     # Check persistent config file
     if os.path.exists(config_path):
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict) and data.get("gemini_model"):
-                    _current_gemini_model = normalize_gemini_model(str(data["gemini_model"]))
-                    return _current_gemini_model
+            data = read_json(config_path)
+            if isinstance(data, dict) and data.get("gemini_model"):
+                _current_gemini_model = normalize_gemini_model(str(data["gemini_model"]))
+                return _current_gemini_model
         except Exception as e:
             print(f"Warning: Failed to read {config_path}: {e}")
 
@@ -126,24 +126,15 @@ def set_gemini_model(model_name: str, config_path: str = CONFIG_PATH) -> str:
 
     # Persist to config file
     try:
-        data_dir = os.path.dirname(config_path)
-        if data_dir:
-            os.makedirs(data_dir, exist_ok=True)
-
-        config_data = {}
-        if os.path.exists(config_path):
-            try:
-                with open(config_path, "r", encoding="utf-8") as f:
-                    config_data = json.load(f)
-                if not isinstance(config_data, dict):
-                    config_data = {}
-            except Exception:
+        try:
+            config_data = read_json(config_path, default={})
+            if not isinstance(config_data, dict):
                 config_data = {}
+        except Exception:
+            config_data = {}
 
         config_data["gemini_model"] = canonical
-
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(config_data, f, indent=2)
+        write_json_atomic(config_path, config_data)
     except Exception as e:
         print(f"Warning: Failed to persist model config to {config_path}: {e}")
 
@@ -309,6 +300,117 @@ def mark_combination_unsupported(model_name: str) -> None:
         _UNSUPPORTED_COMBINATION_MODELS.add(model_name)
 
 
+# Shared domain keyword tables used by both query_targets_bot_tools and
+# tools.registry.select_tools_for_query.
+DOMAIN_TOOL_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "reading_list": (
+        "read", "book", "recommend", "suggestion", "author", "isbn", "pacer",
+    ),
+    "watchlist": (
+        "movie", "movies", "film", "films", "show", "shows", "series", "tv",
+        "episode", "season", "watch", "watched", "watching", "watchlist",
+        "cinema", "anime", "rewatch", "letterboxd", "on deck", "continue watching",
+    ),
+    "reminders": (
+        "remind", "alarm", "schedule", "calendar", "event", "todo", "ical",
+    ),
+    "notes": (
+        "note", "memo",
+    ),
+    "printing": (
+        "print", "printer", "pdf", "export",
+    ),
+    "vault": (
+        "vault", "obsidian", "markdown", "backlink",
+    ),
+    "anki": (
+        "anki", "flashcard", "deck",
+    ),
+    "excel": (
+        "excel", "spreadsheet", "workbook", "sheet", "cell", "xlsx",
+    ),
+    "plex": (
+        "plex", "music", "song", "track", "album", "artist", "playlist",
+        "playing", "played", "listen", "listening", "audio", "tune", "tunes",
+        "hear", "heard", "soundtrack", "playback", "now playing", "nowplaying",
+        "now watching", "nowwatching", "on deck", "continue watching",
+    ),
+}
+
+# Stricter intent keywords for deciding whether a prompt explicitly targets bot tools
+# (used to avoid suppressing Google Search grounding on general-knowledge queries).
+BOT_TOOL_INTENT_KEYWORDS: tuple[str, ...] = (
+    "reading list",
+    "read book",
+    "add book",
+    "books list",
+    "recommendation",
+    "pacer",
+    "reading plan",
+    "reminder",
+    "remind me",
+    "alarm",
+    "schedule",
+    "ical",
+    "calendar",
+    "todo",
+    "event",
+    "note",
+    "notes",
+    "vault",
+    "obsidian",
+    "print",
+    "printer",
+    "export pdf",
+    "make a pdf",
+    "anki",
+    "flashcard",
+    "channel",
+    "discord channel",
+    "ai model",
+    "switch model",
+    "change model",
+    "preference",
+    "prefer",
+    "plex",
+    "playlist",
+    "track",
+    "album",
+    "artist",
+    "music",
+    "song",
+    "now playing",
+    "nowplaying",
+    "now watching",
+    "nowwatching",
+    "watching",
+    "watched",
+    "did i watch",
+    "i watch",
+    "recently watched",
+    "my movies",
+    "my shows",
+    "movie history",
+    "show history",
+    "tv history",
+    "watch history",
+    "watchlist",
+    "on deck",
+    "continue watching",
+    "listening",
+    "listen",
+    "playing",
+    "audio",
+    "tune",
+    "tunes",
+    "playback",
+    "excel",
+    "spreadsheet",
+    "workbook",
+    "sheet",
+)
+
+
 def query_targets_bot_tools(text: str) -> bool:
     """
     Determine if a prompt explicitly targets Shisho's bot tools (reading list,
@@ -317,77 +419,7 @@ def query_targets_bot_tools(text: str) -> bool:
     if not text or not isinstance(text, str):
         return False
     t = text.lower()
-    tool_keywords = [
-        "reading list",
-        "read book",
-        "add book",
-        "books list",
-        "recommendation",
-        "reminder",
-        "remind me",
-        "alarm",
-        "schedule",
-        "note",
-        "notes",
-        "vault",
-        "obsidian",
-        "print",
-        "printer",
-        "anki",
-        "flashcard",
-        "channel",
-        "discord channel",
-        "ai model",
-        "switch model",
-        "change model",
-        "plex",
-        "playlist",
-        "track",
-        "album",
-        "artist",
-        "music",
-        "song",
-        "now playing",
-        "nowplaying",
-        "now watching",
-        "nowwatching",
-        "watching",
-        "watched",
-        "did i watch",
-        "i watch",
-        "recently watched",
-        "my movies",
-        "my shows",
-        "movie history",
-        "show history",
-        "tv history",
-        "watch history",
-        "watchlist",
-        "on deck",
-        "continue watching",
-        "listening",
-        "listen",
-        "playing",
-        "audio",
-        "tune",
-        "tunes",
-        "playback",
-        "excel",
-        "spreadsheet",
-        "workbook",
-        "sheet",
-        "export pdf",
-        "make a pdf",
-        "ical",
-        "calendar",
-        "todo",
-        "event",
-        "pacer",
-        "reading plan",
-        "preference",
-        "prefer",
-    ]
-    return any(k in t for k in tool_keywords)
+    return any(k in t for k in BOT_TOOL_INTENT_KEYWORDS)
 
 
 

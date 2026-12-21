@@ -10,6 +10,7 @@ from google.genai import types
 import sentry_sdk
 
 from utils.db import (
+    clean_discord_id,
     get_discord_user_id,
     get_user_instructions,
     run_in_executor,
@@ -170,7 +171,7 @@ async def handle_update_user_preference(
     if not user_id:
         return "Error: Unable to identify user."
 
-    clean_did = "".join(c for c in str(user_id) if c.isdigit())
+    clean_did = clean_discord_id(user_id)
     if not clean_did:
         return "Error: Invalid user ID."
 

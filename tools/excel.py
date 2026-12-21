@@ -12,15 +12,15 @@ Provides Gemini function declarations and async handlers for:
 
 from __future__ import annotations
 
-import asyncio
 import datetime
 import logging
-from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from google.genai import types
 import sentry_sdk
 
+from tools._common import attach_out_file, parse_bool
+from utils.db import run_in_executor
 from utils.excel_manager import (
     create_workbook,
     get_excel_dir,
@@ -223,13 +223,35 @@ EXCEL_LIST_WORKBOOKS_TOOL = types.FunctionDeclaration(
 # 2. Async Coroutine Tool Handlers
 # =========================================================================
 
+_EXPECTED_EXCEL_ERRORS = (FileNotFoundError, ValueError, PermissionError, OSError)
+_XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _excel_args(args: Any) -> dict[str, Any]:
+    return args if isinstance(args, dict) else {}
+
+
+async def _run_excel(
+    action_label: str,
+    func: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> tuple[Any, str | None]:
+    """Run a blocking excel_manager call via run_in_executor with unified error mapping."""
+    try:
+        return await run_in_executor(func, *args, **kwargs), None
+    except _EXPECTED_EXCEL_ERRORS as e:
+        return None, f"Error {action_label}: {e}"
+    except Exception as e:
+        sentry_sdk.capture_exception(e)
+        return None, f"Error {action_label}: {e}"
+
+
 async def handle_excel_create_workbook(
     bot: Any, args: dict, user_id: str, context: dict | None = None
 ) -> str:
     """Handler for excel_create_workbook AI tool."""
-    if not isinstance(args, dict):
-        args = {}
-
+    args = _excel_args(args)
     filename = str(args.get("filename") or "").strip()
     if not filename:
         return "Error: 'filename' is required to create an Excel workbook."
@@ -244,34 +266,29 @@ async def handle_excel_create_workbook(
     if rows is not None and not isinstance(rows, list):
         rows = None
 
-    try:
-        res = await asyncio.to_thread(
-            create_workbook,
-            filename=filename,
-            sheet_name=sheet_name or "Sheet1",
-            headers=headers,
-            rows=rows,
-            template=template,
-        )
-        return (
-            f"Successfully created Excel workbook '{res['filename']}' "
-            f"with sheet '{res['sheet_name']}' "
-            f"({res['total_rows']} rows, {res['total_columns']} columns)."
-        )
-    except (ValueError, PermissionError, OSError) as e:
-        return f"Error creating workbook: {e}"
-    except Exception as e:
-        sentry_sdk.capture_exception(e)
-        return f"Error creating workbook: {e}"
+    res, err = await _run_excel(
+        "creating workbook",
+        create_workbook,
+        filename=filename,
+        sheet_name=sheet_name or "Sheet1",
+        headers=headers,
+        rows=rows,
+        template=template,
+    )
+    if err:
+        return err
+    return (
+        f"Successfully created Excel workbook '{res['filename']}' "
+        f"with sheet '{res['sheet_name']}' "
+        f"({res['total_rows']} rows, {res['total_columns']} columns)."
+    )
 
 
 async def handle_excel_read_range(
     bot: Any, args: dict, user_id: str, context: dict | None = None
 ) -> str:
     """Handler for excel_read_range AI tool."""
-    if not isinstance(args, dict):
-        args = {}
-
+    args = _excel_args(args)
     filename = str(args.get("filename") or "").strip()
     if not filename:
         return "Error: 'filename' is required to read an Excel workbook."
@@ -284,44 +301,33 @@ async def handle_excel_read_range(
 
     max_rows_raw = args.get("max_rows")
     max_rows = int(max_rows_raw) if str(max_rows_raw or "").isdigit() else 50
+    show_formulas = parse_bool(args.get("show_formulas"), default=False)
 
-    show_formulas_raw = args.get("show_formulas")
-    show_formulas = (
-        bool(show_formulas_raw)
-        if not isinstance(show_formulas_raw, str)
-        else show_formulas_raw.lower() in ("true", "1", "yes")
+    res, err = await _run_excel(
+        "reading range",
+        read_range,
+        filename=filename,
+        sheet_name=sheet_name,
+        cell_range=range_address,
+        max_rows=max_rows,
+        show_formulas=show_formulas,
     )
-
-    try:
-        res = await asyncio.to_thread(
-            read_range,
-            filename=filename,
-            sheet_name=sheet_name,
-            cell_range=range_address,
-            max_rows=max_rows,
-            show_formulas=show_formulas,
-        )
-        parts = [
-            f"### Workbook: `{filename}` (Sheet: `{res['sheet_name']}`, Range: `{res['range']}`)",
-            res["table_markdown"],
-        ]
-        if res.get("truncated"):
-            parts.append("*Note: Table output was truncated for Discord display.*")
-        return "\n\n".join(parts)
-    except (FileNotFoundError, ValueError, PermissionError, OSError) as e:
-        return f"Error reading range: {e}"
-    except Exception as e:
-        sentry_sdk.capture_exception(e)
-        return f"Error reading range: {e}"
+    if err:
+        return err
+    parts = [
+        f"### Workbook: `{filename}` (Sheet: `{res['sheet_name']}`, Range: `{res['range']}`)",
+        res["table_markdown"],
+    ]
+    if res.get("truncated"):
+        parts.append("*Note: Table output was truncated for Discord display.*")
+    return "\n\n".join(parts)
 
 
 async def handle_excel_update_cells(
     bot: Any, args: dict, user_id: str, context: dict | None = None
 ) -> str:
     """Handler for excel_update_cells AI tool."""
-    if not isinstance(args, dict):
-        args = {}
-
+    args = _excel_args(args)
     filename = str(args.get("filename") or "").strip()
     if not filename:
         return "Error: 'filename' is required to update an Excel workbook."
@@ -344,37 +350,32 @@ async def handle_excel_update_cells(
     if rows is not None and not isinstance(rows, list):
         return "Error: 'rows' must be a 2D list of row values."
 
-    try:
-        res = await asyncio.to_thread(
-            write_cells,
-            filename=filename,
-            sheet_name=sheet_name,
-            updates=updates,
-            start_cell=start_cell,
-            rows=rows,
-            clear_range=clear_range,
-        )
-        return (
-            f"Successfully updated '{filename}' (Sheet: '{res['sheet_name']}'): "
-            f"{res['total_modifications']} modifications "
-            f"({res['cleared_cells']} cells cleared, "
-            f"{res['matrix_cells_written']} matrix cells written, "
-            f"{res['individual_cells_updated']} individual cells updated)."
-        )
-    except (FileNotFoundError, ValueError, PermissionError, OSError) as e:
-        return f"Error updating cells: {e}"
-    except Exception as e:
-        sentry_sdk.capture_exception(e)
-        return f"Error updating cells: {e}"
+    res, err = await _run_excel(
+        "updating cells",
+        write_cells,
+        filename=filename,
+        sheet_name=sheet_name,
+        updates=updates,
+        start_cell=start_cell,
+        rows=rows,
+        clear_range=clear_range,
+    )
+    if err:
+        return err
+    return (
+        f"Successfully updated '{filename}' (Sheet: '{res['sheet_name']}'): "
+        f"{res['total_modifications']} modifications "
+        f"({res['cleared_cells']} cells cleared, "
+        f"{res['matrix_cells_written']} matrix cells written, "
+        f"{res['individual_cells_updated']} individual cells updated)."
+    )
 
 
 async def handle_excel_manage_sheet(
     bot: Any, args: dict, user_id: str, context: dict | None = None
 ) -> str:
     """Handler for excel_manage_sheet AI tool."""
-    if not isinstance(args, dict):
-        args = {}
-
+    args = _excel_args(args)
     filename = str(args.get("filename") or "").strip()
     if not filename:
         return "Error: 'filename' is required to manage sheets."
@@ -386,69 +387,51 @@ async def handle_excel_manage_sheet(
     sheet_name = str(args.get("sheet_name") or "").strip() or None
     new_name = str(args.get("new_name") or "").strip() or None
 
-    try:
-        res = await asyncio.to_thread(
-            manage_sheet,
-            filename=filename,
-            action=action,
-            sheet_name=sheet_name,
-            new_name=new_name,
+    res, err = await _run_excel(
+        "managing sheet",
+        manage_sheet,
+        filename=filename,
+        action=action,
+        sheet_name=sheet_name,
+        new_name=new_name,
+    )
+    if err:
+        return err
+    if action == "list":
+        sheets_fmt = ", ".join(
+            f"`{s}`" + (" (Active)" if s == res.get("active_sheet") else "")
+            for s in res.get("sheets", [])
         )
-        if action == "list":
-            sheets_fmt = ", ".join(
-                f"`{s}`" + (" (Active)" if s == res.get("active_sheet") else "")
-                for s in res.get("sheets", [])
-            )
-            return f"Worksheets in '{filename}' ({res['total_sheets']}): {sheets_fmt}"
-        else:
-            return res.get("message") or f"Successfully performed sheet action '{action}' on '{filename}'."
-    except (FileNotFoundError, ValueError, PermissionError, OSError) as e:
-        return f"Error managing sheet: {e}"
-    except Exception as e:
-        sentry_sdk.capture_exception(e)
-        return f"Error managing sheet: {e}"
+        return f"Worksheets in '{filename}' ({res['total_sheets']}): {sheets_fmt}"
+    return res.get("message") or f"Successfully performed sheet action '{action}' on '{filename}'."
 
 
 async def handle_excel_export_workbook(
     bot: Any, args: dict, user_id: str, context: dict | None = None
 ) -> str:
     """Handler for excel_export_workbook AI tool."""
-    if not isinstance(args, dict):
-        args = {}
-
+    args = _excel_args(args)
     filename = str(args.get("filename") or "").strip()
     if not filename:
         return "Error: 'filename' is required to export workbook."
 
     as_filename = str(args.get("as_filename") or "").strip() or None
 
-    try:
-        actual_filename, file_bytes = await asyncio.to_thread(get_workbook_bytes, filename)
-    except (FileNotFoundError, ValueError, PermissionError, OSError) as e:
-        return f"Error exporting workbook: {e}"
-    except Exception as e:
-        sentry_sdk.capture_exception(e)
-        return f"Error exporting workbook: {e}"
+    export_res, err = await _run_excel("exporting workbook", get_workbook_bytes, filename)
+    if err:
+        return err
+    actual_filename, file_bytes = export_res
 
     target_name = as_filename if as_filename else actual_filename
     if not target_name.lower().endswith(".xlsx"):
         target_name += ".xlsx"
 
-    if context is not None and isinstance(context, dict):
-        out_files = context.setdefault("out_files", [])
-        out_files.append(
-            {
-                "filename": target_name,
-                "bytes": file_bytes,
-                "content_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            }
-        )
+    if attach_out_file(context, target_name, file_bytes, content_type=_XLSX_CONTENT_TYPE):
         return f"Successfully exported '{actual_filename}' as '{target_name}' and attached it to the chat message."
-    else:
-        return (
-            f"Workbook '{actual_filename}' is ready ({len(file_bytes)} bytes), "
-            f"but output context was unavailable to attach the file."
-        )
+    return (
+        f"Workbook '{actual_filename}' is ready ({len(file_bytes)} bytes), "
+        f"but output context was unavailable to attach the file."
+    )
 
 
 def _list_workbooks_sync(query: str | None = None) -> list[dict[str, Any]]:
@@ -494,29 +477,25 @@ async def handle_excel_list_workbooks(
     bot: Any, args: dict, user_id: str, context: dict | None = None
 ) -> str:
     """Handler for excel_list_workbooks AI tool."""
-    if not isinstance(args, dict):
-        args = {}
-
+    args = _excel_args(args)
     query = str(args.get("query") or "").strip() or None
 
-    try:
-        files = await asyncio.to_thread(_list_workbooks_sync, query)
-        if not files:
-            return (
-                f"No Excel workbooks found in storage matching '{query}'."
-                if query
-                else "No Excel workbooks found in storage."
-            )
+    files, err = await _run_excel("listing workbooks", _list_workbooks_sync, query)
+    if err:
+        return err
+    if not files:
+        return (
+            f"No Excel workbooks found in storage matching '{query}'."
+            if query
+            else "No Excel workbooks found in storage."
+        )
 
-        lines = [f"### Available Excel Workbooks ({len(files)}):"]
-        for f in files:
-            sheets_str = (
-                ", ".join(f"`{s}`" for s in f["sheets"]) if f["sheets"] else "*(unknown)*"
-            )
-            lines.append(
-                f"- **`{f['filename']}`** ({f['size_kb']} KB, modified {f['modified']}) — Sheets: {sheets_str}"
-            )
-        return "\n".join(lines)
-    except Exception as e:
-        sentry_sdk.capture_exception(e)
-        return f"Error listing workbooks: {e}"
+    lines = [f"### Available Excel Workbooks ({len(files)}):"]
+    for f in files:
+        sheets_str = (
+            ", ".join(f"`{s}`" for s in f["sheets"]) if f["sheets"] else "*(unknown)*"
+        )
+        lines.append(
+            f"- **`{f['filename']}`** ({f['size_kb']} KB, modified {f['modified']}) — Sheets: {sheets_str}"
+        )
+    return "\n".join(lines)

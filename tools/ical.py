@@ -2,11 +2,10 @@
 tools/ical.py - AI Tool definitions and handlers for generating iCalendar (.ics) event files.
 """
 
-from datetime import datetime, timezone
-import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 from google.genai import types
 
+from tools._common import attach_out_file, safe_filename
 from utils.db import get_pb_client, get_discord_user_id, run_in_executor
 from utils.discord_helpers import UNLINKED_ACCOUNT_MESSAGE
 from utils import ical as ical_utils
@@ -289,17 +288,8 @@ async def handle_create_ical_event(
         return f"Error generating iCalendar file: {str(e)}"
 
     # Register output file for Discord / Email attachment
-    safe_filename = re.sub(r'[\\/*?:"<>| ]', "_", title).strip("_") or "event"
-    ics_filename = f"{safe_filename}.ics"
-
-    if context is not None and isinstance(context, dict):
-        if "out_files" not in context:
-            context["out_files"] = []
-        context["out_files"].append({
-            "filename": ics_filename,
-            "bytes": ics_bytes,
-            "content_type": "text/calendar; charset=utf-8",
-        })
+    ics_filename = f"{safe_filename(title, fallback='event')}.ics"
+    attach_out_file(context, ics_filename, ics_bytes, content_type="text/calendar; charset=utf-8")
 
     # Build human-readable response preview
     details = [
@@ -375,17 +365,8 @@ async def handle_create_ical_todo(
     except Exception as e:
         return f"Error generating iCalendar task file: {str(e)}"
 
-    safe_filename = re.sub(r'[\\/*?:"<>| ]', "_", title).strip("_") or "task"
-    ics_filename = f"{safe_filename}.ics"
-
-    if context is not None and isinstance(context, dict):
-        if "out_files" not in context:
-            context["out_files"] = []
-        context["out_files"].append({
-            "filename": ics_filename,
-            "bytes": ics_bytes,
-            "content_type": "text/calendar; charset=utf-8",
-        })
+    ics_filename = f"{safe_filename(title, fallback='task')}.ics"
+    attach_out_file(context, ics_filename, ics_bytes, content_type="text/calendar; charset=utf-8")
 
     details = [
         f"Successfully created To-Do task: **{title}**",
@@ -473,14 +454,7 @@ async def handle_export_reminders_ical(
     except Exception as e:
         return f"Error building reminders calendar file: {str(e)}"
 
-    if context is not None and isinstance(context, dict):
-        if "out_files" not in context:
-            context["out_files"] = []
-        context["out_files"].append({
-            "filename": filename,
-            "bytes": ics_bytes,
-            "content_type": "text/calendar; charset=utf-8",
-        })
+    attach_out_file(context, filename, ics_bytes, content_type="text/calendar; charset=utf-8")
 
     item_type = "task(s)" if is_todos else "event(s)"
     return (

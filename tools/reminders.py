@@ -4,6 +4,8 @@ tools/reminders.py - AI Tool definitions and handlers for the Reminders domain.
 
 from google.genai import types
 
+from tools._common import get_cog, parse_bool
+
 
 SET_REMINDER_TOOL = types.FunctionDeclaration(
     name="set_reminder",
@@ -145,9 +147,9 @@ BATCH_SET_REMINDERS_TOOL = types.FunctionDeclaration(
 
 async def handle_set_reminder(bot, args: dict, user_id: str) -> str:
     """Handler for the set_reminder AI tool."""
-    reminders_cog = bot.get_cog("Reminders")
-    if not reminders_cog:
-        return "Error: Reminders cog is unavailable."
+    reminders_cog, err = get_cog(bot, "Reminders")
+    if err:
+        return err
     when = str(args.get("when") or args.get("time") or args.get("remind_at") or "").strip()
     text = str(args.get("text") or args.get("reminder_text") or args.get("message") or "").strip()
     tz = str(args.get("timezone") or args.get("tz") or "").strip()
@@ -162,9 +164,9 @@ async def handle_set_reminder(bot, args: dict, user_id: str) -> str:
 
 async def handle_list_reminders(bot, args: dict, user_id: str) -> str:
     """Handler for the list_reminders AI tool."""
-    reminders_cog = bot.get_cog("Reminders")
-    if not reminders_cog:
-        return "Error: Reminders cog is unavailable."
+    reminders_cog, err = get_cog(bot, "Reminders")
+    if err:
+        return err
     raw_status = args.get("status") or args.get("filter")
     status = str(raw_status).strip().lower() if raw_status is not None else "active"
     limit = args.get("limit")
@@ -179,9 +181,9 @@ async def handle_list_reminders(bot, args: dict, user_id: str) -> str:
 
 async def handle_delete_reminder(bot, args: dict, user_id: str) -> str:
     """Handler for the delete_reminder AI tool."""
-    reminders_cog = bot.get_cog("Reminders")
-    if not reminders_cog:
-        return "Error: Reminders cog is unavailable."
+    reminders_cog, err = get_cog(bot, "Reminders")
+    if err:
+        return err
     query = str(args.get("query") or args.get("reminder") or args.get("id") or "").strip()
     if not query:
         return "Error: Reminder text, index, ID, or 'all' is required."
@@ -191,9 +193,9 @@ async def handle_delete_reminder(bot, args: dict, user_id: str) -> str:
 
 async def handle_update_reminder(bot, args: dict, user_id: str) -> str:
     """Handler for the update_reminder AI tool."""
-    reminders_cog = bot.get_cog("Reminders")
-    if not reminders_cog:
-        return "Error: Reminders cog is unavailable."
+    reminders_cog, err = get_cog(bot, "Reminders")
+    if err:
+        return err
     query = str(args.get("query") or args.get("reminder") or args.get("id") or "").strip()
     if not query:
         return "Error: Reminder text, index, or ID is required."
@@ -206,12 +208,7 @@ async def handle_update_reminder(bot, args: dict, user_id: str) -> str:
     book = args.get("book")
     book_str = str(book).strip() if book is not None else None
     raw_is_sent = args.get("is_sent")
-    if isinstance(raw_is_sent, str):
-        is_sent = raw_is_sent.strip().lower() in ("true", "1", "yes")
-    elif raw_is_sent is not None:
-        is_sent = bool(raw_is_sent)
-    else:
-        is_sent = None
+    is_sent = parse_bool(raw_is_sent) if raw_is_sent is not None else None
 
     return await reminders_cog.update_reminder(
         user_id,
@@ -226,9 +223,9 @@ async def handle_update_reminder(bot, args: dict, user_id: str) -> str:
 
 async def handle_batch_set_reminders(bot, args: dict, user_id: str) -> str:
     """Handler for the batch_set_reminders AI tool."""
-    reminders_cog = bot.get_cog("Reminders")
-    if not reminders_cog:
-        return "Error: Reminders cog is unavailable."
+    reminders_cog, err = get_cog(bot, "Reminders")
+    if err:
+        return err
 
     raw_reminders = args.get("reminders")
     if not raw_reminders or not isinstance(raw_reminders, list):

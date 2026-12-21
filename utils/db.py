@@ -81,6 +81,13 @@ def validate_pb_token(token: str, url: str | None = None) -> Any:
         return None
 
 
+def clean_discord_id(value: Any) -> str:
+    """Extract only digit characters from a Discord ID/mention string."""
+    if value is None:
+        return ""
+    return "".join(c for c in str(value) if c.isdigit())
+
+
 def get_discord_user_id(
     pb: Union[PocketBase, Any, str, int, None] = None,
     discord_id: Union[str, int, None] = None,
@@ -101,7 +108,7 @@ def get_discord_user_id(
     if not discord_id:
         return None
 
-    clean_did = "".join(c for c in str(discord_id) if c.isdigit())
+    clean_did = clean_discord_id(discord_id)
     if not clean_did:
         return None
 
@@ -159,7 +166,7 @@ def get_user_instructions(
     if not user_id:
         return []
 
-    clean_did = "".join(c for c in str(user_id) if c.isdigit())
+    clean_did = clean_discord_id(user_id)
     if not clean_did:
         return []
 
@@ -220,7 +227,7 @@ def update_user_instructions(
     if not user_id:
         return False
 
-    clean_did = "".join(c for c in str(user_id) if c.isdigit())
+    clean_did = clean_discord_id(user_id)
     if not clean_did:
         return False
 
@@ -332,7 +339,7 @@ async def run_in_executor(func: Callable[..., T], *args: Any, **kwargs: Any) -> 
     return await asyncio.to_thread(func, *args)
 
 
-def _get_pb_field(obj: Any, attr: str, fallback: Any = "") -> Any:
+def get_pb_field(obj: Any, attr: str, fallback: Any = "") -> Any:
     """Safely read a field from either a PocketBase Record or dict."""
     val = getattr(obj, attr, None)
     if val is None and isinstance(obj, dict):
@@ -340,6 +347,10 @@ def _get_pb_field(obj: Any, attr: str, fallback: Any = "") -> Any:
     elif val is None and hasattr(obj, "get"):
         val = obj.get(attr)
     return val if val is not None else fallback
+
+
+# Backward-compatible private alias
+_get_pb_field = get_pb_field
 
 
 def resolve_user_book_id(

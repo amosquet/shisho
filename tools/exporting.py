@@ -5,11 +5,11 @@ tools/exporting.py - AI Tool definition and handler for exporting documents, not
 import io
 import os
 from typing import Any
-import discord
 from google.genai import types
 from PIL import Image
 import sentry_sdk
 
+from tools._common import attach_out_file
 from utils.pdf import compile_text_to_pdf, is_pdf
 
 
@@ -96,13 +96,6 @@ async def handle_export_pdf(
                 sentry_sdk.capture_exception(e)
                 return f"Error compiling text to PDF: {e}"
 
-    if context is not None and isinstance(context.get("out_files"), list):
-        context["out_files"].append(
-            {
-                "filename": final_filename,
-                "bytes": file_bytes,
-            }
-        )
+    if attach_out_file(context, final_filename, file_bytes):
         return f"Successfully generated '{final_filename}' and attached it to the chat message."
-    else:
-        return f"Successfully generated '{final_filename}', but output context was unavailable to attach the file."
+    return f"Successfully generated '{final_filename}', but output context was unavailable to attach the file."

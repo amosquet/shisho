@@ -8,7 +8,8 @@ import discord
 from google.genai import types
 import sentry_sdk
 
-from utils.discord_helpers import format_for_discord, split_message, is_user_authorized
+from tools._common import get_context_guild
+from utils.discord_helpers import format_for_discord, split_message
 
 
 SEND_CHANNEL_MESSAGE_TOOL = types.FunctionDeclaration(
@@ -121,17 +122,7 @@ async def handle_send_channel_message(
     if not message_content:
         return "Error: 'message' argument is required."
 
-    # Determine active guild from context
-    guild = None
-    if context:
-        msg = context.get("message")
-        if msg and hasattr(msg, "guild") and msg.guild:
-            guild = msg.guild
-        interaction = context.get("interaction")
-        if not guild and interaction and hasattr(interaction, "guild") and interaction.guild:
-            guild = interaction.guild
-        if not guild:
-            guild = context.get("guild")
+    guild = get_context_guild(context)
 
     target_channel = _resolve_target_channel(bot, channel_query, guild)
 
@@ -168,16 +159,7 @@ async def handle_list_channels(
     bot: Any, args: dict, user_id: str, context: dict | None = None
 ) -> str:
     """Handler for listing available text channels."""
-    guild = None
-    if context:
-        msg = context.get("message")
-        if msg and hasattr(msg, "guild") and msg.guild:
-            guild = msg.guild
-        interaction = context.get("interaction")
-        if not guild and interaction and hasattr(interaction, "guild") and interaction.guild:
-            guild = interaction.guild
-        if not guild:
-            guild = context.get("guild")
+    guild = get_context_guild(context)
 
     if not guild and getattr(bot, "guilds", None):
         guild = bot.guilds[0]

@@ -2,10 +2,9 @@
 tools/models.py - AI Tool definitions and handlers for AI Model configuration and management.
 """
 
-import os
-import discord
 from google.genai import types
 
+from tools._common import is_bot_owner
 from utils.llm import get_gemini_model, set_gemini_model, validate_gemini_model
 
 
@@ -34,34 +33,9 @@ GET_AI_MODEL_TOOL = types.FunctionDeclaration(
 )
 
 
-async def _is_bot_owner(bot, user_id: str) -> bool:
-    """Checks if the user ID belongs to the bot owner."""
-    if not user_id:
-        return False
-
-    owner_id_env = os.getenv("OWNER_ID")
-    if owner_id_env and str(user_id).strip() == owner_id_env.strip():
-        return True
-
-    try:
-        uid_int = int(user_id)
-        if hasattr(bot, "is_owner"):
-            obj = discord.Object(id=uid_int)
-            if await bot.is_owner(obj):
-                return True
-        if getattr(bot, "owner_id", None) == uid_int:
-            return True
-        if getattr(bot, "owner_ids", None) and uid_int in bot.owner_ids:
-            return True
-    except Exception:
-        pass
-
-    return False
-
-
 async def handle_set_ai_model(bot, args: dict, user_id: str) -> str:
     """Handler for the set_ai_model AI tool."""
-    if not await _is_bot_owner(bot, user_id):
+    if not await is_bot_owner(bot, user_id):
         return "Permission denied: Only the bot owner is permitted to change the active AI model."
 
     model_arg = str(args.get("model", args.get("model_name", ""))).strip()

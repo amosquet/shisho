@@ -4,6 +4,8 @@ tools/notes.py - AI Tool definitions and handlers for the Notes domain.
 
 from google.genai import types
 
+from tools._common import get_cog, parse_bool
+
 
 ADD_NOTE_TOOL = types.FunctionDeclaration(
     name="add_note",
@@ -167,17 +169,13 @@ def extract_attachments_from_context(context: dict | None) -> list[tuple[str, by
 
 async def handle_add_note(bot, args: dict, user_id: str, context: dict | None = None) -> str:
     """Handler for the add_note AI tool."""
-    notes_cog = bot.get_cog("Notes")
-    if not notes_cog:
-        return "Error: Notes cog is unavailable."
+    notes_cog, err = get_cog(bot, "Notes")
+    if err:
+        return err
     text = str(args.get("text") or "").strip()
     title = str(args.get("title") or "").strip()
     editor = str(args.get("editor") or "").strip()
-    raw_archived = args.get("archived")
-    if isinstance(raw_archived, str):
-        archived = raw_archived.strip().lower() in ("true", "1", "yes")
-    else:
-        archived = bool(raw_archived) if raw_archived is not None else False
+    archived = parse_bool(args.get("archived"), default=False)
     book = str(args.get("book") or "").strip() or None
 
     attachments = extract_attachments_from_context(context)
@@ -197,20 +195,16 @@ async def handle_add_note(bot, args: dict, user_id: str, context: dict | None = 
 
 async def handle_get_notes(bot, args: dict, user_id: str) -> str:
     """Handler for the get_notes AI tool."""
-    notes_cog = bot.get_cog("Notes")
-    if not notes_cog:
-        return "Error: Notes cog is unavailable."
+    notes_cog, err = get_cog(bot, "Notes")
+    if err:
+        return err
     query = str(args.get("query") or args.get("search") or "").strip()
     book = str(args.get("book") or "").strip() or None
     archived_arg = args.get("archived")
-    if archived_arg is None:
-        archived = False
-    elif isinstance(archived_arg, str) and archived_arg.lower() in ("all", "both", "any"):
+    if isinstance(archived_arg, str) and archived_arg.strip().lower() in ("all", "both", "any"):
         archived = None
-    elif isinstance(archived_arg, str):
-        archived = archived_arg.lower() in ("true", "1", "yes", "archived")
     else:
-        archived = bool(archived_arg)
+        archived = parse_bool(archived_arg, default=False, extra_true=("archived",))
 
     notes = await notes_cog.get_notes(user_id, limit=10, query=query or None, archived=archived, book=book)
     if isinstance(notes, str):
@@ -234,9 +228,9 @@ async def handle_get_notes(bot, args: dict, user_id: str) -> str:
 
 async def handle_archive_note(bot, args: dict, user_id: str) -> str:
     """Handler for the archive_note AI tool."""
-    notes_cog = bot.get_cog("Notes")
-    if not notes_cog:
-        return "Error: Notes cog is unavailable."
+    notes_cog, err = get_cog(bot, "Notes")
+    if err:
+        return err
     query = str(args.get("query") or args.get("title") or args.get("id") or "").strip()
     if not query:
         return "Error: Note title, keyword, or ID is required."
@@ -245,9 +239,9 @@ async def handle_archive_note(bot, args: dict, user_id: str) -> str:
 
 async def handle_unarchive_note(bot, args: dict, user_id: str) -> str:
     """Handler for the unarchive_note AI tool."""
-    notes_cog = bot.get_cog("Notes")
-    if not notes_cog:
-        return "Error: Notes cog is unavailable."
+    notes_cog, err = get_cog(bot, "Notes")
+    if err:
+        return err
     query = str(args.get("query") or args.get("title") or args.get("id") or "").strip()
     if not query:
         return "Error: Note title, keyword, or ID is required."
@@ -256,9 +250,9 @@ async def handle_unarchive_note(bot, args: dict, user_id: str) -> str:
 
 async def handle_delete_note(bot, args: dict, user_id: str) -> str:
     """Handler for the delete_note AI tool."""
-    notes_cog = bot.get_cog("Notes")
-    if not notes_cog:
-        return "Error: Notes cog is unavailable."
+    notes_cog, err = get_cog(bot, "Notes")
+    if err:
+        return err
     query = str(args.get("query") or args.get("title") or args.get("id") or "").strip()
     if not query:
         return "Error: Note title, keyword, or ID is required."
@@ -268,17 +262,17 @@ async def handle_delete_note(bot, args: dict, user_id: str) -> str:
 
 async def handle_delete_archived_notes(bot, args: dict, user_id: str) -> str:
     """Handler for the delete_archived_notes AI tool."""
-    notes_cog = bot.get_cog("Notes")
-    if not notes_cog:
-        return "Error: Notes cog is unavailable."
+    notes_cog, err = get_cog(bot, "Notes")
+    if err:
+        return err
     return await notes_cog.delete_archived_notes(user_id)
 
 
 async def handle_update_note(bot, args: dict, user_id: str, context: dict | None = None) -> str:
     """Handler for the update_note AI tool."""
-    notes_cog = bot.get_cog("Notes")
-    if not notes_cog:
-        return "Error: Notes cog is unavailable."
+    notes_cog, err = get_cog(bot, "Notes")
+    if err:
+        return err
     query = str(args.get("query") or args.get("title") or args.get("id") or "").strip()
     if not query:
         return "Error: Note title, keyword, or ID is required."
@@ -286,11 +280,8 @@ async def handle_update_note(bot, args: dict, user_id: str, context: dict | None
     text = args.get("text")
     editor = args.get("editor")
     book = args.get("book")
-    archived = args.get("archived")
-    if isinstance(archived, str):
-        archived = archived.strip().lower() in ("true", "1", "yes")
-    elif archived is not None:
-        archived = bool(archived)
+    raw_archived = args.get("archived")
+    archived = parse_bool(raw_archived) if raw_archived is not None else None
     attachments = extract_attachments_from_context(context)
     return await notes_cog.update_note(
         user_id,

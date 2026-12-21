@@ -6,6 +6,7 @@ from datetime import datetime
 import os
 from google.genai import types
 
+from tools._common import get_cog, unpack_tool_args
 from utils import tmdb as tmdb_utils
 
 
@@ -169,20 +170,12 @@ DELETE_MEDIA_TOOL = types.FunctionDeclaration(
 )
 
 
-def _unpack_args(args, user_id, kwargs):
-    if isinstance(args, str) and isinstance(user_id, dict):
-        return user_id, args
-    if user_id is None and "user_id" in kwargs:
-        user_id = kwargs["user_id"]
-    return args or {}, user_id
-
-
 async def handle_add_media(bot, args: dict, user_id: str = None, context: dict | None = None, **kwargs) -> str:
     """Handler for the add_media AI tool."""
-    args, user_id = _unpack_args(args, user_id, kwargs)
-    watchlist_cog = bot.get_cog("Watchlist")
-    if not watchlist_cog:
-        return "Error: Watchlist cog is unavailable."
+    args, user_id = unpack_tool_args(args, user_id, kwargs)
+    watchlist_cog, err = get_cog(bot, "Watchlist")
+    if err:
+        return err
 
     title = str(args.get("title", "")).strip()
     if not title:
@@ -282,10 +275,10 @@ async def handle_add_media(bot, args: dict, user_id: str = None, context: dict |
 
 async def handle_get_watchlist(bot, args: dict, user_id: str = None, context: dict | None = None, **kwargs) -> str:
     """Handler for the get_watchlist AI tool."""
-    args, user_id = _unpack_args(args, user_id, kwargs)
-    watchlist_cog = bot.get_cog("Watchlist")
-    if not watchlist_cog:
-        return "Error: Watchlist cog is unavailable."
+    args, user_id = unpack_tool_args(args, user_id, kwargs)
+    watchlist_cog, err = get_cog(bot, "Watchlist")
+    if err:
+        return err
 
     status_filter = str(args.get("status", "")).strip().lower()
     type_filter = str(args.get("media_type", args.get("mediaType", ""))).strip().lower()
@@ -348,10 +341,10 @@ async def handle_get_watchlist(bot, args: dict, user_id: str = None, context: di
 
 async def handle_update_media(bot, args: dict, user_id: str = None, context: dict | None = None, **kwargs) -> str:
     """Handler for the update_media AI tool."""
-    args, user_id = _unpack_args(args, user_id, kwargs)
-    watchlist_cog = bot.get_cog("Watchlist")
-    if not watchlist_cog:
-        return "Error: Watchlist cog is unavailable."
+    args, user_id = unpack_tool_args(args, user_id, kwargs)
+    watchlist_cog, err = get_cog(bot, "Watchlist")
+    if err:
+        return err
 
     query = str(args.get("query", args.get("title", ""))).strip()
     if not query:
@@ -410,10 +403,10 @@ async def handle_update_media(bot, args: dict, user_id: str = None, context: dic
 
 async def handle_delete_media(bot, args: dict, user_id: str = None, context: dict | None = None, **kwargs) -> str:
     """Handler for the delete_media AI tool."""
-    args, user_id = _unpack_args(args, user_id, kwargs)
-    watchlist_cog = bot.get_cog("Watchlist")
-    if not watchlist_cog:
-        return "Error: Watchlist cog is unavailable."
+    args, user_id = unpack_tool_args(args, user_id, kwargs)
+    watchlist_cog, err = get_cog(bot, "Watchlist")
+    if err:
+        return err
 
     query = str(args.get("query", args.get("title", ""))).strip()
     if not query:

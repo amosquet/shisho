@@ -2,8 +2,10 @@
 tools/recommendations.py - AI Tool definitions and handlers for Friend & Public Book Recommendations.
 """
 
-import os
 from google.genai import types
+
+from tools._common import get_cog, is_bot_owner, parse_bool
+from utils.db import clean_discord_id
 
 
 GET_RECOMMENDATIONS_TOOL = types.FunctionDeclaration(
@@ -88,11 +90,9 @@ async def handle_get_recommendations(
     **kwargs,
 ) -> str:
     """Handler for the get_recommendations AI tool."""
-    if bot is None:
-        return "Error: Bot instance is required."
-    suggested_cog = bot.get_cog("SuggestedBooks")
-    if not suggested_cog:
-        return "Error: SuggestedBooks cog is unavailable."
+    suggested_cog, err = get_cog(bot, "SuggestedBooks")
+    if err:
+        return err
 
     if args is None:
         args = {}
@@ -117,11 +117,9 @@ async def handle_add_recommendation(
     **kwargs,
 ) -> str:
     """Handler for the add_recommendation AI tool."""
-    if bot is None:
-        return "Error: Bot instance is required."
-    suggested_cog = bot.get_cog("SuggestedBooks")
-    if not suggested_cog:
-        return "Error: SuggestedBooks cog is unavailable."
+    suggested_cog, err = get_cog(bot, "SuggestedBooks")
+    if err:
+        return err
 
     if args is None:
         args = {}
@@ -139,15 +137,14 @@ async def handle_add_recommendation(
         combined_args.get("recipient_discord_id") or combined_args.get("recipient") or ""
     ).strip()
     msg = str(combined_args.get("message") or "").strip()
-    is_pub = combined_args.get("is_public")
-    if isinstance(is_pub, str):
-        is_pub = is_pub.strip().lower() in ("true", "1", "yes")
+    raw_is_pub = combined_args.get("is_public")
+    is_pub = parse_bool(raw_is_pub) if raw_is_pub is not None else None
 
     if not title and not isbn:
         return "Error: Book title or ISBN is required."
 
     rec_did = ""
-    rec_digits = "".join(c for c in rec_raw if c.isdigit())
+    rec_digits = clean_discord_id(rec_raw)
     if len(rec_digits) >= 15:
         rec_did = rec_digits
     elif rec_raw:
@@ -195,11 +192,9 @@ async def handle_delete_recommendation(
     **kwargs,
 ) -> str:
     """Handler for the delete_recommendation AI tool."""
-    if bot is None:
-        return "Error: Bot instance is required."
-    suggested_cog = bot.get_cog("SuggestedBooks")
-    if not suggested_cog:
-        return "Error: SuggestedBooks cog is unavailable."
+    suggested_cog, err = get_cog(bot, "SuggestedBooks")
+    if err:
+        return err
 
     if args is None:
         args = {}
@@ -214,8 +209,7 @@ async def handle_delete_recommendation(
 
     if not query:
         return "Error: Query is required."
-    owner_id_str = os.getenv("OWNER_ID", "0")
-    is_owner = str(uid) == owner_id_str
+    is_owner = await is_bot_owner(bot, uid)
     res = await suggested_cog.delete_suggestion(
         query, user_discord_id=uid, is_owner=is_owner
     )

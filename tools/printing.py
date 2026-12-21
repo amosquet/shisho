@@ -3,8 +3,12 @@ tools/printing.py - AI Tool definitions and handlers for the Printing domain.
 """
 
 import os
+import re
 import sentry_sdk
 from google.genai import types
+
+from tools._common import get_cog, is_vault_authorized
+from utils import obsidian as vault_utils
 from utils.db import run_in_executor
 from utils.pdf import compile_text_to_pdf, is_pdf
 
@@ -126,7 +130,6 @@ def score_attachment_match(att: dict, target_filename: str) -> float:
         return 85.0
 
     # 4. Token-based overlap
-    import re
     att_tokens = set(t for t in re.findall(r"[a-z0-9]+", att_lower) if len(t) >= 2)
     target_tokens = set(t for t in re.findall(r"[a-z0-9]+", target_lower) if len(t) >= 2)
 
@@ -190,6 +193,28 @@ def select_best_attachment(
     return None
 
 
+async def _read_or_search_vault_note(
+    target: str,
+    *,
+    retry_with_tokens: bool = False,
+) -> dict | None:
+    """Attempt to read a note directly from the Obsidian vault, falling back to search."""
+    try:
+        return await run_in_executor(vault_utils.read_note, rel_path=target)
+    except Exception:
+        results = await run_in_executor(vault_utils.search_vault, query=target, max_results=1)
+        if not results and retry_with_tokens:
+            stop = ("from", "today", "yesterday", "the", "my", "a", "an")
+            tokens = [w for w in re.findall(r"\w+", target) if w.lower() not in stop]
+            if tokens:
+                results = await run_in_executor(
+                    vault_utils.search_vault, query=" ".join(tokens), max_results=1
+                )
+        if results:
+            return await run_in_executor(vault_utils.read_note, rel_path=results[0]["path"])
+    return None
+
+
 async def _resolve_printable_content(
     bot, args: dict, user_id: str, context: dict | None = None
 ) -> tuple[bytes, str, str | None]:
@@ -246,7 +271,6 @@ async def _resolve_printable_content(
                                     fallback_name = "note_attachment.pdf" if is_pdf(file_bytes) else "note_attachment.txt"
                                     filename = att_name or fallback_name
                     except Exception as e:
-                        import sentry_sdk
                         sentry_sdk.capture_exception(e)
 
                 if not file_bytes:
@@ -260,10 +284,7 @@ async def _resolve_printable_content(
 
     # 3. Check vault_path if provided
     if not file_bytes and vault_path:
-        from tools.obsidian import _is_vault_authorized
-        from utils import obsidian as vault_utils
-
-        if not await _is_vault_authorized(bot, user_id):
+        if not await is_vault_authorized(bot, user_id):
             return b"", "", "Permission Denied: You are not authorized to access or print notes from the Obsidian vault."
 
         if not vault_utils.get_vault_path():
@@ -271,16 +292,9 @@ async def _resolve_printable_content(
 
         note_data = None
         try:
-            note_data = await run_in_executor(vault_utils.read_note, rel_path=vault_path)
-        except Exception:
-            # Fallback to search query across vault
-            try:
-                results = await run_in_executor(vault_utils.search_vault, query=vault_path, max_results=1)
-                if results:
-                    note_data = await run_in_executor(vault_utils.read_note, rel_path=results[0]["path"])
-            except Exception as e:
-                import sentry_sdk
-                sentry_sdk.capture_exception(e)
+            note_data = await _read_or_search_vault_note(vault_path)
+        except Exception as e:
+            sentry_sdk.capture_exception(e)
 
         if note_data and note_data.get("content"):
             file_bytes = note_data["content"].encode("utf-8")
@@ -295,9 +309,6 @@ async def _resolve_printable_content(
 
     # 5. Fallback: if filename or note_id was specified but no printable content was found, check Obsidian vault
     if not file_bytes and (filename or note_id):
-        from tools.obsidian import _is_vault_authorized
-        from utils import obsidian as vault_utils
-
         search_target = note_id or filename
         if search_target and search_target.lower() not in (
             "document.pdf",
@@ -308,25 +319,14 @@ async def _resolve_printable_content(
             "document",
         ):
             try:
-                if vault_utils.get_vault_path() and await _is_vault_authorized(bot, user_id):
-                    note_data = None
-                    try:
-                        note_data = await run_in_executor(vault_utils.read_note, rel_path=search_target)
-                    except Exception:
-                        results = await run_in_executor(vault_utils.search_vault, query=search_target, max_results=1)
-                        if not results:
-                            import re
-                            tokens = [w for w in re.findall(r"\w+", search_target) if w.lower() not in ("from", "today", "yesterday", "the", "my", "a", "an")]
-                            if tokens:
-                                results = await run_in_executor(vault_utils.search_vault, query=" ".join(tokens), max_results=1)
-                        if results:
-                            note_data = await run_in_executor(vault_utils.read_note, rel_path=results[0]["path"])
-
+                if vault_utils.get_vault_path() and await is_vault_authorized(bot, user_id):
+                    note_data = await _read_or_search_vault_note(
+                        search_target, retry_with_tokens=True
+                    )
                     if note_data and note_data.get("content"):
                         file_bytes = note_data["content"].encode("utf-8")
                         filename = note_data.get("filename") or f"{search_target}.md"
             except Exception as e:
-                import sentry_sdk
                 sentry_sdk.capture_exception(e)
 
     if not file_bytes:
@@ -346,7 +346,6 @@ async def _resolve_printable_content(
                     text_content, title=doc_title, paper_size=paper_size
                 )
             except Exception as pdf_err:
-                import sentry_sdk
                 sentry_sdk.capture_exception(pdf_err)
                 # If compilation fails or content cannot be decoded as UTF-8, sanitize extension to .txt
                 filename = os.path.splitext(filename)[0] + ".txt"
@@ -356,9 +355,9 @@ async def _resolve_printable_content(
 
 async def handle_print_document(bot, args: dict, user_id: str, context: dict | None = None) -> str:
     """Handler for the print_document AI tool."""
-    print_cog = bot.get_cog("Print")
-    if not print_cog:
-        return "Error: Print cog is unavailable."
+    print_cog, err = get_cog(bot, "Print")
+    if err:
+        return err
 
     file_bytes, filename, error_msg = await _resolve_printable_content(bot, args, user_id, context)
     if error_msg:
@@ -395,9 +394,9 @@ async def handle_print_document(bot, args: dict, user_id: str, context: dict | N
 
 async def handle_list_print_jobs(bot, args: dict, user_id: str, context: dict | None = None) -> str:
     """Handler for the list_print_jobs AI tool."""
-    print_cog = bot.get_cog("Print")
-    if not print_cog:
-        return "Error: Print cog is unavailable."
+    print_cog, err = get_cog(bot, "Print")
+    if err:
+        return err
     raw_status = args.get("status") or args.get("filter")
     status = str(raw_status).strip().lower() if raw_status is not None else "all"
     limit = args.get("limit")
@@ -410,9 +409,9 @@ async def handle_list_print_jobs(bot, args: dict, user_id: str, context: dict | 
 
 async def handle_cancel_print_job(bot, args: dict, user_id: str, context: dict | None = None) -> str:
     """Handler for the cancel_print_job AI tool."""
-    print_cog = bot.get_cog("Print")
-    if not print_cog:
-        return "Error: Print cog is unavailable."
+    print_cog, err = get_cog(bot, "Print")
+    if err:
+        return err
     query = str(args.get("query") or args.get("job") or args.get("filename") or args.get("id") or "").strip()
     if not query:
         return "Error: Print job filename, ID, or index is required."
