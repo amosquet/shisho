@@ -15,7 +15,8 @@ from utils.plex.music_playback import PlexMusicPlaybackMixin
 from utils.plex.playlists import PlexPlaylistsMixin
 from utils.plex.state import PlexStateMixin
 from utils.plex.suggestions import PlexSuggestionsMixin
-from utils.plex.video import PlexVideoMixin
+from utils.plex.video_library import PlexVideoLibraryMixin
+from utils.plex.video_playback import PlexVideoPlaybackMixin
 
 
 class PlexMusicMonitor(
@@ -27,7 +28,8 @@ class PlexMusicMonitor(
     PlexMetadataMixin,
     PlexExternalLinksMixin,
     PlexSuggestionsMixin,
-    PlexVideoMixin,
+    PlexVideoPlaybackMixin,
+    PlexVideoLibraryMixin,
 ):
     """Monitors a Plex Media Server for active music sessions, history, top rotation, and cover art."""
 

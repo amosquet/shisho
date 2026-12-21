@@ -225,6 +225,80 @@ class PlexMusicLibraryMixin:
             "top_albums": formatted_top,
         }
 
+    @staticmethod
+    def _extract_tag_strings(raw_tags: Any) -> list[str]:
+        tags: list[str] = []
+        if isinstance(raw_tags, list):
+            for entry in raw_tags:
+                if isinstance(entry, dict) and entry.get("tag"):
+                    tags.append(str(entry["tag"]))
+                elif isinstance(entry, str):
+                    tags.append(entry)
+        return tags
+
+    @staticmethod
+    def _format_cached_album(cached_data: dict[str, Any], base_url: str) -> dict[str, Any]:
+        data_copy = dict(cached_data)
+        cover_ver = data_copy.get("_cover_version")
+        if cover_ver:
+            prefix = base_url.rstrip("/") if base_url else ""
+            data_copy["cover_url"] = f"{prefix}/api/plex/cover?v={cover_ver}"
+        return data_copy
+
+    def _build_album_tracks(
+        self, track_items: list[dict[str, Any]], fallback_artist: str
+    ) -> tuple[list[dict[str, Any]], int, set[str]]:
+        tracks: list[dict[str, Any]] = []
+        total_duration_ms = 0
+        formats_set: set[str] = set()
+
+        for idx, t_raw in enumerate(track_items, start=1):
+            t_num = int(t_raw.get("index") or t_raw.get("trackNumber") or idx)
+            t_title = t_raw.get("title") or f"Track {t_num}"
+            t_artist = (
+                t_raw.get("originalTitle")
+                or t_raw.get("grandparentTitle")
+                or t_raw.get("parentTitle")
+                or fallback_artist
+            )
+            dur = int(t_raw.get("duration") or 0)
+            total_duration_ms += dur
+            t_plays = int(t_raw.get("viewCount") or 0)
+
+            audio_info = self._extract_audio_stream_info_json(t_raw)
+            if audio_info.get("audio_quality"):
+                formats_set.add(audio_info["audio_quality"])
+
+            t_file = audio_info.get("file_path") or str(t_raw.get("file") or "").strip() or None
+            tracks.append({
+                "rating_key": str(t_raw.get("ratingKey") or ""),
+                "index": t_num,
+                "title": t_title,
+                "artist": t_artist,
+                "duration_ms": dur,
+                "view_count": t_plays,
+                "audio_codec": audio_info.get("audio_codec"),
+                "audio_quality": audio_info.get("audio_quality"),
+                "file_path": t_file,
+                "file_name": os.path.basename(t_file) if t_file else None,
+                "folder_path": os.path.dirname(t_file) if t_file else None,
+                "file_size": audio_info.get("file_size"),
+            })
+
+        tracks.sort(key=lambda t: t.get("index", 0))
+        return tracks, total_duration_ms, formats_set
+
+    @staticmethod
+    def _pick_best_audio_quality(formats_set: set[str]) -> str:
+        if not formats_set:
+            return ""
+        sorted_formats = sorted(
+            formats_set,
+            key=lambda f: (1 if "FLAC" in f else 0, 1 if "24-bit" in f else 0),
+            reverse=True,
+        )
+        return sorted_formats[0]
+
     async def get_album_details(self, rating_key: str, base_url: str = "") -> dict[str, Any] | None:
         """Fetch album metadata and its tracklist from Plex."""
         clean_key = self._normalize_key(rating_key)
@@ -243,18 +317,12 @@ class PlexMusicLibraryMixin:
             cached_at, cached_data = self._album_cache[clean_key]
             if (now - cached_at) < self.album_cache_ttl:
                 self._album_cache.move_to_end(clean_key)
-                data_copy = dict(cached_data)
-                cover_ver = data_copy.get("_cover_version")
-                if cover_ver:
-                    prefix = base_url.rstrip("/") if base_url else ""
-                    data_copy["cover_url"] = f"{prefix}/api/plex/cover?v={cover_ver}"
-                return data_copy
+                return self._format_cached_album(cached_data, base_url)
 
         album_items, track_items = await asyncio.gather(
             self._fetch_plex_items(f"/library/metadata/{clean_key}"),
             self._fetch_plex_items(f"/library/metadata/{clean_key}/children"),
         )
-
         if not album_items and not track_items:
             return None
 
@@ -263,8 +331,7 @@ class PlexMusicLibraryMixin:
         item_sec_id = str(album_raw.get("librarySectionID") or "")
         if not self._matches_section(sec_title, item_sec_id):
             return None
-        item_type = str(album_raw.get("type") or "").lower()
-        if item_type == "track":
+        if str(album_raw.get("type") or "").lower() == "track":
             parent_key = str(album_raw.get("parentRatingKey") or "").strip()
             if parent_key and parent_key != clean_key:
                 return await self.get_album_details(parent_key, base_url=base_url)
@@ -276,91 +343,21 @@ class PlexMusicLibraryMixin:
             or album_raw.get("originalTitle")
             or "Unknown Artist"
         )
-        year = album_raw.get("year")
-        summary = album_raw.get("summary") or ""
-        view_count = int(album_raw.get("viewCount") or 0)
-        last_played_at = album_raw.get("lastViewedAt")
-        studio = album_raw.get("studio") or ""
-
-        genres: list[str] = []
-        raw_genres = album_raw.get("Genre") or []
-        if isinstance(raw_genres, list):
-            for g in raw_genres:
-                if isinstance(g, dict) and g.get("tag"):
-                    genres.append(str(g["tag"]))
-                elif isinstance(g, str):
-                    genres.append(g)
-
         thumb_path = self._sanitize_thumb_path(str(album_raw.get("thumb") or ""))
         cover_version = self._cover_version_key(clean_key, thumb_path) if thumb_path else ""
         if cover_version and thumb_path:
             self._register_thumb(cover_version, thumb_path)
-
         prefix = base_url.rstrip("/") if base_url else ""
         cover_url = f"{prefix}/api/plex/cover?v={cover_version}" if cover_version else None
 
-        tracks: list[dict[str, Any]] = []
-        total_duration_ms = 0
-        formats_set: set[str] = set()
+        tracks, total_duration_ms, formats_set = self._build_album_tracks(track_items, artist)
+        album_folder = next((os.path.dirname(t["file_path"]) for t in tracks if t.get("file_path")), None)
+        best_quality = self._pick_best_audio_quality(formats_set)
 
-        for idx, t_raw in enumerate(track_items, start=1):
-            t_num = int(t_raw.get("index") or t_raw.get("trackNumber") or idx)
-            t_title = t_raw.get("title") or f"Track {t_num}"
-            t_artist = (
-                t_raw.get("originalTitle")
-                or t_raw.get("grandparentTitle")
-                or t_raw.get("parentTitle")
-                or artist
-            )
-            dur = int(t_raw.get("duration") or 0)
-            total_duration_ms += dur
-            t_plays = int(t_raw.get("viewCount") or 0)
-
-            audio_info = self._extract_audio_stream_info_json(t_raw)
-            if audio_info.get("audio_quality"):
-                formats_set.add(audio_info["audio_quality"])
-
-            t_file = audio_info.get("file_path") or str(t_raw.get("file") or "").strip() or None
-
-            tracks.append({
-                "rating_key": str(t_raw.get("ratingKey") or ""),
-                "index": t_num,
-                "title": t_title,
-                "artist": t_artist,
-                "duration_ms": dur,
-                "view_count": t_plays,
-                "audio_codec": audio_info.get("audio_codec"),
-                "audio_quality": audio_info.get("audio_quality"),
-                "file_path": t_file,
-                "file_name": os.path.basename(t_file) if t_file else None,
-                "folder_path": os.path.dirname(t_file) if t_file else None,
-                "file_size": audio_info.get("file_size"),
-            })
-
-        tracks.sort(key=lambda t: t.get("index", 0))
-
-        album_folder = None
-        for t in tracks:
-            if t.get("file_path"):
-                album_folder = os.path.dirname(t["file_path"])
-                break
-
-        # Best overall audio format label
-        best_quality = ""
-        if formats_set:
-            sorted_formats = sorted(
-                list(formats_set),
-                key=lambda f: (1 if "FLAC" in f else 0, 1 if "24-bit" in f else 0),
-                reverse=True,
-            )
-            best_quality = sorted_formats[0]
-
-        # Resolve YouTube Music and Qobuz links for the album
         youtube_music_url, qobuz_url = await asyncio.gather(
             self._lookup_youtube_music_url(title, artist, kind="album"),
             self._lookup_qobuz_url(title, artist, kind="album"),
         )
-
         artist_rating_key = str(
             album_raw.get("parentRatingKey")
             or (track_items[0].get("grandparentRatingKey") if track_items else "")
@@ -372,13 +369,13 @@ class PlexMusicLibraryMixin:
             "artist_rating_key": artist_rating_key,
             "title": title,
             "artist": artist,
-            "year": year,
-            "summary": summary,
-            "genres": genres,
-            "studio": studio,
+            "year": album_raw.get("year"),
+            "summary": album_raw.get("summary") or "",
+            "genres": self._extract_tag_strings(album_raw.get("Genre")),
+            "studio": album_raw.get("studio") or "",
             "folder_path": album_folder,
-            "view_count": view_count,
-            "last_played_at": last_played_at,
+            "view_count": int(album_raw.get("viewCount") or 0),
+            "last_played_at": album_raw.get("lastViewedAt"),
             "cover_url": cover_url,
             "_cover_version": cover_version,
             "track_count": len(tracks),
@@ -394,131 +391,41 @@ class PlexMusicLibraryMixin:
         self._album_cache.move_to_end(clean_key)
         while len(self._album_cache) > 500:
             self._album_cache.popitem(last=False)
-
         return result
 
-    async def get_artist_details(self, rating_key: str, base_url: str = "") -> dict[str, Any] | None:
-        """Fetch artist profile, albums (discography), and top tracks from Plex."""
-        clean_key = self._normalize_key(rating_key)
-        if not clean_key or not self.is_configured:
-            return None
-
-        if not clean_key.isdigit():
-            found = await self.search_library(clean_key, media_type="artist", limit=1)
-            if found and found[0].get("rating_key"):
-                clean_key = str(found[0]["rating_key"])
-            else:
-                return None
-
-        now = time.time()
-        if clean_key in self._artist_cache:
-            cached_at, cached_data = self._artist_cache[clean_key]
-            if (now - cached_at) < self.artist_cache_ttl:
-                self._artist_cache.move_to_end(clean_key)
-                data_copy = dict(cached_data)
-                prefix = base_url.rstrip("/") if base_url else ""
-                avatar_ver = data_copy.get("_avatar_version")
-                backdrop_ver = data_copy.get("_backdrop_version")
-                if avatar_ver:
-                    data_copy["avatar_url"] = f"{prefix}/api/plex/cover?v={avatar_ver}"
-                if backdrop_ver:
-                    data_copy["backdrop_url"] = f"{prefix}/api/plex/cover?v={backdrop_ver}"
-                if "albums" in data_copy:
-                    formatted_albums = []
-                    for a in data_copy["albums"]:
-                        ac = dict(a)
-                        aver = ac.get("_cover_version")
-                        if aver:
-                            ac["cover_url"] = f"{prefix}/api/plex/cover?v={aver}"
-                        formatted_albums.append(ac)
-                    data_copy["albums"] = formatted_albums
-                if "singles" in data_copy:
-                    formatted_singles = []
-                    for s in data_copy["singles"]:
-                        sc = dict(s)
-                        sver = sc.get("_cover_version")
-                        if sver:
-                            sc["cover_url"] = f"{prefix}/api/plex/cover?v={sver}"
-                        formatted_singles.append(sc)
-                    data_copy["singles"] = formatted_singles
-                return data_copy
-
-        sec_id = await self.get_music_section_id()
-
-        gather_coros = [
-            self._fetch_plex_items(f"/library/metadata/{clean_key}"),
-            self._fetch_plex_items(f"/library/metadata/{clean_key}/children"),
-            self._fetch_plex_items(f"/library/metadata/{clean_key}/allLeaves"),
-            self._fetch_plex_container(f"/library/metadata/{clean_key}/hubs"),
-        ]
-        if sec_id:
-            gather_coros.append(
-                self._fetch_plex_items(f"/library/sections/{sec_id}/all?type=9&artist.id={clean_key}")
-            )
-
-        gathered = await asyncio.gather(*gather_coros)
-        artist_items = gathered[0]
-        album_items = gathered[1]
-        track_items = gathered[2]
-        hubs_container = gathered[3] if len(gathered) > 3 and isinstance(gathered[3], dict) else {}
-        section_album_items = gathered[4] if len(gathered) > 4 and isinstance(gathered[4], list) else []
-
-        if not artist_items and not album_items and not track_items and not section_album_items:
-            return None
-
-        artist_raw = artist_items[0] if artist_items else {}
-        sec_title = str(artist_raw.get("librarySectionTitle") or "")
-        item_sec_id = str(artist_raw.get("librarySectionID") or "")
-        if not self._matches_section(sec_title, item_sec_id):
-            return None
-        item_type = str(artist_raw.get("type") or "").lower()
-        if item_type == "album":
-            parent_key = str(artist_raw.get("parentRatingKey") or "").strip()
-            if parent_key and parent_key != clean_key:
-                return await self.get_artist_details(parent_key, base_url=base_url)
-        elif item_type == "track":
-            grandparent_key = str(artist_raw.get("grandparentRatingKey") or "").strip()
-            if grandparent_key and grandparent_key != clean_key:
-                return await self.get_artist_details(grandparent_key, base_url=base_url)
-
-        name = artist_raw.get("title") or "Unknown Artist"
-        summary = artist_raw.get("summary") or ""
-
-        genres: list[str] = []
-        raw_genres = artist_raw.get("Genre") or []
-        if isinstance(raw_genres, list):
-            for g in raw_genres:
-                if isinstance(g, dict) and g.get("tag"):
-                    genres.append(str(g["tag"]))
-                elif isinstance(g, str):
-                    genres.append(g)
-
-        countries: list[str] = []
-        raw_countries = artist_raw.get("Country") or []
-        if isinstance(raw_countries, list):
-            for c in raw_countries:
-                if isinstance(c, dict) and c.get("tag"):
-                    countries.append(str(c["tag"]))
-                elif isinstance(c, str):
-                    countries.append(c)
-
+    @staticmethod
+    def _format_cached_artist(cached_data: dict[str, Any], base_url: str) -> dict[str, Any]:
+        data_copy = dict(cached_data)
         prefix = base_url.rstrip("/") if base_url else ""
+        avatar_ver = data_copy.get("_avatar_version")
+        backdrop_ver = data_copy.get("_backdrop_version")
+        if avatar_ver:
+            data_copy["avatar_url"] = f"{prefix}/api/plex/cover?v={avatar_ver}"
+        if backdrop_ver:
+            data_copy["backdrop_url"] = f"{prefix}/api/plex/cover?v={backdrop_ver}"
+        for list_key in ("albums", "singles"):
+            if list_key in data_copy:
+                formatted = []
+                for entry in data_copy[list_key]:
+                    ec = dict(entry)
+                    ver = ec.get("_cover_version")
+                    if ver:
+                        ec["cover_url"] = f"{prefix}/api/plex/cover?v={ver}"
+                    formatted.append(ec)
+                data_copy[list_key] = formatted
+        return data_copy
 
-        # Artist avatar
-        avatar_thumb = self._sanitize_thumb_path(str(artist_raw.get("thumb") or ""))
-        avatar_version = self._cover_version_key(clean_key, avatar_thumb) if avatar_thumb else ""
-        if avatar_version and avatar_thumb:
-            self._register_thumb(avatar_version, avatar_thumb)
-        avatar_url = f"{prefix}/api/plex/cover?v={avatar_version}" if avatar_version else None
-
-        # Artist backdrop art
-        art_path = self._sanitize_thumb_path(str(artist_raw.get("art") or ""))
-        art_version = self._cover_version_key(f"art_{clean_key}", art_path) if art_path else ""
-        if art_version and art_path:
-            self._register_thumb(art_version, art_path)
-        backdrop_url = f"{prefix}/api/plex/cover?v={art_version}" if art_version else None
-
-        # Tracks & Statistics
+    def _summarize_artist_tracks(
+        self, track_items: list[dict[str, Any]]
+    ) -> tuple[
+        list[dict[str, Any]],
+        dict[str, int],
+        dict[str, int],
+        dict[str, dict[str, Any]],
+        int,
+        int,
+        list[str],
+    ]:
         all_tracks: list[dict[str, Any]] = []
         track_count_by_album: dict[str, int] = defaultdict(int)
         plays_by_album: dict[str, int] = defaultdict(int)
@@ -563,20 +470,29 @@ class PlexMusicLibraryMixin:
                 "folder_path": os.path.dirname(t_file) if t_file else None,
             })
 
-        # Top Tracks sorted by plays descending
         all_tracks.sort(key=lambda t: t.get("view_count", 0), reverse=True)
-        top_tracks = all_tracks[:10]
-
         artist_folders = set()
         for t in all_tracks:
             fp = t.get("file_path")
             if fp:
-                alb_dir = os.path.dirname(fp)
-                art_dir = os.path.dirname(alb_dir)
+                art_dir = os.path.dirname(os.path.dirname(fp))
                 if art_dir:
                     artist_folders.add(art_dir)
 
-        # Parse Hubs if available
+        return (
+            all_tracks,
+            track_count_by_album,
+            plays_by_album,
+            album_meta_from_tracks,
+            total_plays,
+            total_duration_ms,
+            sorted(artist_folders),
+        )
+
+    @staticmethod
+    def _parse_artist_hubs(
+        hubs_container: dict[str, Any]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         hub_albums: list[dict[str, Any]] = []
         hub_singles: list[dict[str, Any]] = []
         hubs = hubs_container.get("Hub") or []
@@ -597,53 +513,63 @@ class PlexMusicLibraryMixin:
                 hub_singles.extend(valid_items)
             elif any(term in h_id or term in h_title for term in ("album", "discography")):
                 hub_albums.extend(valid_items)
+        return hub_albums, hub_singles
 
-        def _is_single_or_ep(t_title: str) -> bool:
-            low = t_title.lower().strip()
-            return (
-                low.endswith(" - ep")
-                or low.endswith(" (ep)")
-                or low.endswith(" [ep]")
-                or low.endswith(" ep")
-                or low == "ep"
-                or low.endswith(" - single")
-                or low.endswith(" (single)")
-                or low.endswith(" [single]")
-                or low.endswith(" single")
-                or low == "single"
-                or " - ep - " in low
-                or " - single - " in low
-                or " [single]" in low
-                or " (single)" in low
-            )
+    @staticmethod
+    def _is_single_or_ep(t_title: str) -> bool:
+        low = t_title.lower().strip()
+        return (
+            low.endswith(" - ep")
+            or low.endswith(" (ep)")
+            or low.endswith(" [ep]")
+            or low.endswith(" ep")
+            or low == "ep"
+            or low.endswith(" - single")
+            or low.endswith(" (single)")
+            or low.endswith(" [single]")
+            or low.endswith(" single")
+            or low == "single"
+            or " - ep - " in low
+            or " - single - " in low
+            or " [single]" in low
+            or " (single)" in low
+        )
 
-        # Separate items into Albums vs Singles & EPs
+    @classmethod
+    def _partition_artist_releases(
+        cls,
+        hub_albums: list[dict[str, Any]],
+        hub_singles: list[dict[str, Any]],
+        album_items: list[dict[str, Any]],
+        section_album_items: list[dict[str, Any]],
+        album_meta_from_tracks: dict[str, dict[str, Any]],
+        track_count_by_album: dict[str, int],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         seen_album_keys: set[str] = set()
         seen_single_keys: set[str] = set()
         resolved_albums: list[dict[str, Any]] = []
         resolved_singles: list[dict[str, Any]] = []
 
-        # 1. Process hub singles first (authoritative from Plex)
+        # 1. Hub singles first (authoritative from Plex)
         for s in hub_singles:
             k = str(s.get("ratingKey") or "")
             if k and k not in seen_single_keys:
                 seen_single_keys.add(k)
                 resolved_singles.append(s)
 
-        # 2. Process album_items (from /children) & hub_albums
+        # 2. album_items (/children) & hub_albums
         for alb in (hub_albums + album_items):
             k = str(alb.get("ratingKey") or "")
             if not k or k in seen_album_keys or k in seen_single_keys:
                 continue
-            title = str(alb.get("title") or "")
-            if _is_single_or_ep(title):
+            if cls._is_single_or_ep(str(alb.get("title") or "")):
                 seen_single_keys.add(k)
                 resolved_singles.append(alb)
             else:
                 seen_album_keys.add(k)
                 resolved_albums.append(alb)
 
-        # 3. Process section_album_items and album_meta_from_tracks
+        # 3. Remaining section albums and albums inferred from tracks
         additional_candidates: list[dict[str, Any]] = []
         cand_keys: set[str] = set()
         for cand in section_album_items + list(album_meta_from_tracks.values()):
@@ -655,75 +581,145 @@ class PlexMusicLibraryMixin:
         had_studio_albums = bool(resolved_albums)
         for cand in additional_candidates:
             k = str(cand.get("ratingKey") or "")
-            title = str(cand.get("title") or "")
             t_count = int(cand.get("leafCount") or 0) or track_count_by_album.get(k, 0)
-            if _is_single_or_ep(title):
-                seen_single_keys.add(k)
-                resolved_singles.append(cand)
-            elif had_studio_albums:
-                # Plex /children only returns studio albums; missing ones are Singles/EPs
+            if cls._is_single_or_ep(str(cand.get("title") or "")) or had_studio_albums or t_count < 6:
                 seen_single_keys.add(k)
                 resolved_singles.append(cand)
             else:
-                # If no studio albums were returned by /children, releases with 6+ tracks may be albums
-                if t_count >= 6:
-                    seen_album_keys.add(k)
-                    resolved_albums.append(cand)
-                else:
-                    seen_single_keys.add(k)
-                    resolved_singles.append(cand)
+                seen_album_keys.add(k)
+                resolved_albums.append(cand)
 
-        # Albums formatting
-        albums: list[dict[str, Any]] = []
-        for alb in resolved_albums:
-            a_key = str(alb.get("ratingKey") or "")
-            a_thumb = self._sanitize_thumb_path(str(alb.get("thumb") or ""))
-            a_ver = self._cover_version_key(a_key, a_thumb) if a_thumb else ""
-            if a_ver and a_thumb:
-                self._register_thumb(a_ver, a_thumb)
-            a_cover = f"{prefix}/api/plex/cover?v={a_ver}" if a_ver else None
+        return resolved_albums, resolved_singles
 
-            a_track_count = int(alb.get("leafCount") or 0) or track_count_by_album.get(a_key, 0)
-            a_plays = max(int(alb.get("viewCount") or 0), plays_by_album.get(a_key, 0))
-
-            albums.append({
-                "rating_key": a_key,
-                "title": alb.get("title") or "Untitled Album",
-                "year": alb.get("year"),
-                "view_count": a_plays,
-                "track_count": a_track_count,
-                "cover_url": a_cover,
-                "_cover_version": a_ver,
+    def _format_artist_release_list(
+        self,
+        releases: list[dict[str, Any]],
+        prefix: str,
+        default_title: str,
+        track_count_by_album: dict[str, int],
+        plays_by_album: dict[str, int],
+    ) -> list[dict[str, Any]]:
+        formatted: list[dict[str, Any]] = []
+        for entry in releases:
+            key = str(entry.get("ratingKey") or "")
+            thumb = self._sanitize_thumb_path(str(entry.get("thumb") or ""))
+            ver = self._cover_version_key(key, thumb) if thumb else ""
+            if ver and thumb:
+                self._register_thumb(ver, thumb)
+            cover = f"{prefix}/api/plex/cover?v={ver}" if ver else None
+            track_count = int(entry.get("leafCount") or 0) or track_count_by_album.get(key, 0)
+            plays = max(int(entry.get("viewCount") or 0), plays_by_album.get(key, 0))
+            formatted.append({
+                "rating_key": key,
+                "title": entry.get("title") or default_title,
+                "year": entry.get("year"),
+                "view_count": plays,
+                "track_count": track_count,
+                "cover_url": cover,
+                "_cover_version": ver,
             })
+        formatted.sort(key=lambda r: (r.get("year") or 0, r.get("view_count") or 0), reverse=True)
+        return formatted
 
-        albums.sort(key=lambda a: (a.get("year") or 0, a.get("view_count") or 0), reverse=True)
+    async def get_artist_details(self, rating_key: str, base_url: str = "") -> dict[str, Any] | None:
+        """Fetch artist profile, albums (discography), and top tracks from Plex."""
+        clean_key = self._normalize_key(rating_key)
+        if not clean_key or not self.is_configured:
+            return None
 
-        # Singles & EPs formatting
-        singles: list[dict[str, Any]] = []
-        for s in resolved_singles:
-            s_key = str(s.get("ratingKey") or "")
-            s_thumb = self._sanitize_thumb_path(str(s.get("thumb") or ""))
-            s_ver = self._cover_version_key(s_key, s_thumb) if s_thumb else ""
-            if s_ver and s_thumb:
-                self._register_thumb(s_ver, s_thumb)
-            s_cover = f"{prefix}/api/plex/cover?v={s_ver}" if s_ver else None
+        if not clean_key.isdigit():
+            found = await self.search_library(clean_key, media_type="artist", limit=1)
+            if found and found[0].get("rating_key"):
+                clean_key = str(found[0]["rating_key"])
+            else:
+                return None
 
-            s_track_count = int(s.get("leafCount") or 0) or track_count_by_album.get(s_key, 0)
-            s_plays = max(int(s.get("viewCount") or 0), plays_by_album.get(s_key, 0))
+        now = time.time()
+        if clean_key in self._artist_cache:
+            cached_at, cached_data = self._artist_cache[clean_key]
+            if (now - cached_at) < self.artist_cache_ttl:
+                self._artist_cache.move_to_end(clean_key)
+                return self._format_cached_artist(cached_data, base_url)
 
-            singles.append({
-                "rating_key": s_key,
-                "title": s.get("title") or "Untitled Single",
-                "year": s.get("year"),
-                "view_count": s_plays,
-                "track_count": s_track_count,
-                "cover_url": s_cover,
-                "_cover_version": s_ver,
-            })
+        sec_id = await self.get_music_section_id()
+        gather_coros = [
+            self._fetch_plex_items(f"/library/metadata/{clean_key}"),
+            self._fetch_plex_items(f"/library/metadata/{clean_key}/children"),
+            self._fetch_plex_items(f"/library/metadata/{clean_key}/allLeaves"),
+            self._fetch_plex_container(f"/library/metadata/{clean_key}/hubs"),
+        ]
+        if sec_id:
+            gather_coros.append(
+                self._fetch_plex_items(f"/library/sections/{sec_id}/all?type=9&artist.id={clean_key}")
+            )
 
-        singles.sort(key=lambda s: (s.get("year") or 0, s.get("view_count") or 0), reverse=True)
+        gathered = await asyncio.gather(*gather_coros)
+        artist_items = gathered[0]
+        album_items = gathered[1]
+        track_items = gathered[2]
+        hubs_container = gathered[3] if len(gathered) > 3 and isinstance(gathered[3], dict) else {}
+        section_album_items = gathered[4] if len(gathered) > 4 and isinstance(gathered[4], list) else []
 
-        # External Links
+        if not artist_items and not album_items and not track_items and not section_album_items:
+            return None
+
+        artist_raw = artist_items[0] if artist_items else {}
+        sec_title = str(artist_raw.get("librarySectionTitle") or "")
+        item_sec_id = str(artist_raw.get("librarySectionID") or "")
+        if not self._matches_section(sec_title, item_sec_id):
+            return None
+        item_type = str(artist_raw.get("type") or "").lower()
+        if item_type == "album":
+            parent_key = str(artist_raw.get("parentRatingKey") or "").strip()
+            if parent_key and parent_key != clean_key:
+                return await self.get_artist_details(parent_key, base_url=base_url)
+        elif item_type == "track":
+            grandparent_key = str(artist_raw.get("grandparentRatingKey") or "").strip()
+            if grandparent_key and grandparent_key != clean_key:
+                return await self.get_artist_details(grandparent_key, base_url=base_url)
+
+        name = artist_raw.get("title") or "Unknown Artist"
+        prefix = base_url.rstrip("/") if base_url else ""
+
+        avatar_thumb = self._sanitize_thumb_path(str(artist_raw.get("thumb") or ""))
+        avatar_version = self._cover_version_key(clean_key, avatar_thumb) if avatar_thumb else ""
+        if avatar_version and avatar_thumb:
+            self._register_thumb(avatar_version, avatar_thumb)
+        avatar_url = f"{prefix}/api/plex/cover?v={avatar_version}" if avatar_version else None
+
+        art_path = self._sanitize_thumb_path(str(artist_raw.get("art") or ""))
+        art_version = self._cover_version_key(f"art_{clean_key}", art_path) if art_path else ""
+        if art_version and art_path:
+            self._register_thumb(art_version, art_path)
+        backdrop_url = f"{prefix}/api/plex/cover?v={art_version}" if art_version else None
+
+        (
+            all_tracks,
+            track_count_by_album,
+            plays_by_album,
+            album_meta_from_tracks,
+            total_plays,
+            total_duration_ms,
+            folder_paths,
+        ) = self._summarize_artist_tracks(track_items)
+
+        hub_albums, hub_singles = self._parse_artist_hubs(hubs_container)
+        resolved_albums, resolved_singles = self._partition_artist_releases(
+            hub_albums,
+            hub_singles,
+            album_items,
+            section_album_items,
+            album_meta_from_tracks,
+            track_count_by_album,
+        )
+
+        albums = self._format_artist_release_list(
+            resolved_albums, prefix, "Untitled Album", track_count_by_album, plays_by_album
+        )
+        singles = self._format_artist_release_list(
+            resolved_singles, prefix, "Untitled Single", track_count_by_album, plays_by_album
+        )
+
         youtube_music_url, qobuz_url = await asyncio.gather(
             self._lookup_youtube_music_artist_url(name),
             self._lookup_qobuz_url(name, name, kind="artist"),
@@ -732,10 +728,10 @@ class PlexMusicLibraryMixin:
         result = {
             "rating_key": clean_key,
             "name": name,
-            "summary": summary,
-            "genres": genres,
-            "countries": countries,
-            "folder_paths": sorted(list(artist_folders)),
+            "summary": artist_raw.get("summary") or "",
+            "genres": self._extract_tag_strings(artist_raw.get("Genre")),
+            "countries": self._extract_tag_strings(artist_raw.get("Country")),
+            "folder_paths": folder_paths,
             "avatar_url": avatar_url,
             "backdrop_url": backdrop_url,
             "_avatar_version": avatar_version,
@@ -747,7 +743,7 @@ class PlexMusicLibraryMixin:
             "total_plays": total_plays,
             "youtube_music_url": youtube_music_url,
             "qobuz_url": qobuz_url,
-            "top_tracks": top_tracks,
+            "top_tracks": all_tracks[:10],
             "albums": albums,
             "singles": singles,
         }
@@ -756,7 +752,6 @@ class PlexMusicLibraryMixin:
         self._artist_cache.move_to_end(clean_key)
         while len(self._artist_cache) > 300:
             self._artist_cache.popitem(last=False)
-
         return result
 
     def _format_search_item(self, item: dict[str, Any], base_url: str = "") -> dict[str, Any] | None:

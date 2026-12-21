@@ -121,6 +121,213 @@ class PlexMetadataMixin:
 
         return False
 
+    async def _resolve_now_playing_target(
+        self, clean_type: str, artist_filter: str
+    ) -> tuple[str, str, str, dict[str, Any] | None] | None:
+        now = await self.get_now_playing()
+        track = now.get("track")
+        if not track:
+            return None
+
+        if clean_type == "album":
+            parent_key = self._normalize_key(track.get("parent_rating_key", ""))
+            if parent_key and parent_key.isdigit():
+                return (
+                    parent_key,
+                    "",
+                    artist_filter,
+                    {
+                        "ratingKey": parent_key,
+                        "type": "album",
+                        "title": str(track.get("album") or ""),
+                        "parentTitle": str(track.get("artist") or ""),
+                    },
+                )
+            if track.get("album"):
+                next_artist = artist_filter or str(track.get("artist") or "")
+                return "", str(track["album"]), next_artist, None
+            if track.get("rating_key"):
+                rk = self._normalize_key(track["rating_key"])
+                return rk, "", artist_filter, {
+                    "ratingKey": rk,
+                    "type": "track",
+                    "title": str(track.get("title") or ""),
+                }
+            return "", "", artist_filter, None
+
+        if clean_type == "artist":
+            gp_key = self._normalize_key(
+                track.get("grandparent_rating_key") or track.get("artist_rating_key") or ""
+            )
+            if gp_key and gp_key.isdigit():
+                return (
+                    gp_key,
+                    "",
+                    artist_filter,
+                    {
+                        "ratingKey": gp_key,
+                        "type": "artist",
+                        "title": str(track.get("artist") or ""),
+                    },
+                )
+            if track.get("artist"):
+                return "", str(track["artist"]), artist_filter, None
+            if track.get("rating_key"):
+                rk = self._normalize_key(track["rating_key"])
+                return rk, "", artist_filter, {
+                    "ratingKey": rk,
+                    "type": "track",
+                    "title": str(track.get("title") or ""),
+                }
+            return "", "", artist_filter, None
+
+        rk = self._normalize_key(track.get("rating_key", ""))
+        if not rk:
+            return None
+        return (
+            rk,
+            "",
+            artist_filter,
+            {
+                "ratingKey": rk,
+                "type": "track",
+                "title": str(track.get("title") or ""),
+                "originalTitle": str(track.get("artist") or ""),
+                "parentTitle": str(track.get("album") or ""),
+            },
+        )
+
+    async def _resolve_playlist_target(
+        self, clean_q: str
+    ) -> tuple[str, dict[str, Any]] | None:
+        playlists = await self.get_playlists()
+        q_lower = clean_q.lower()
+        matched_pl = None
+        for p in playlists:
+            p_title = str(p.get("title") or "").strip()
+            if p_title.lower() == q_lower:
+                matched_pl = p
+                break
+            if matched_pl is None and q_lower in p_title.lower():
+                matched_pl = p
+        if not matched_pl or not matched_pl.get("rating_key"):
+            return None
+        target_key = self._normalize_key(matched_pl["rating_key"])
+        return target_key, {
+            "ratingKey": target_key,
+            "type": "playlist",
+            "title": str(matched_pl.get("title") or ""),
+            "summary": str(matched_pl.get("summary") or ""),
+        }
+
+    async def _resolve_search_target(
+        self, clean_q: str, clean_type: str, artist_filter: str, album_filter: str
+    ) -> tuple[str, dict[str, Any]] | None:
+        candidates: list[dict[str, Any]] = []
+        if clean_type in ("all", "track", "album", "artist"):
+            candidates = await self.search_library(clean_q, media_type=clean_type, limit=15)
+        if not candidates:
+            candidates = await self._search_any_plex_library(clean_q, media_type=clean_type, limit=15)
+        if not candidates:
+            return None
+
+        q_lower = clean_q.lower()
+        art_lower = (artist_filter or "").strip().lower()
+        alb_lower = (album_filter or "").strip().lower()
+
+        def _score_candidate(c: dict[str, Any]) -> tuple[int, int, int, int]:
+            c_title = str(c.get("title") or c.get("name") or "").strip().lower()
+            c_artist = str(c.get("artist") or c.get("album_artist") or "").strip().lower()
+            c_album = str(c.get("album") or "").strip().lower()
+            c_type = str(c.get("media_type") or "").strip().lower()
+
+            type_match = 1 if (clean_type == "all" or c_type == clean_type) else 0
+            art_match = (
+                2 if (art_lower and c_artist == art_lower)
+                else (1 if (art_lower and art_lower in c_artist) else 0)
+            )
+            alb_match = (
+                2 if (alb_lower and c_album == alb_lower)
+                else (1 if (alb_lower and alb_lower in c_album) else 0)
+            )
+            title_match = 2 if c_title == q_lower else (1 if q_lower in c_title else 0)
+            return (type_match, art_match, alb_match, title_match)
+
+        best = max(candidates, key=_score_candidate)
+        rk = self._normalize_key(best.get("rating_key", ""))
+        if not rk:
+            return None
+        raw_from_candidate = best.get("raw") if isinstance(best.get("raw"), dict) else {}
+        resolved_hint = {
+            **raw_from_candidate,
+            "ratingKey": rk,
+            "type": str(best.get("media_type") or (clean_type if clean_type != "all" else "track")),
+            "title": str(best.get("title") or best.get("name") or ""),
+        }
+        if best.get("section_id"):
+            resolved_hint["librarySectionID"] = str(best["section_id"])
+        return rk, resolved_hint
+
+    async def _fetch_resolved_metadata_item(
+        self, target_key: str, clean_type: str, resolved_hint: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if clean_type == "playlist":
+            try:
+                pl_items = await self._fetch_plex_items(f"/playlists/{target_key}")
+                if pl_items and isinstance(pl_items[0], dict):
+                    item_raw = dict(pl_items[0])
+                    item_raw["ratingKey"] = str(item_raw.get("ratingKey") or target_key)
+                    item_raw["type"] = "playlist"
+                    return item_raw
+            except Exception:
+                pass
+            return resolved_hint or {"ratingKey": target_key, "type": "playlist", "title": ""}
+
+        try:
+            fetched = await self._fetch_plex_items(f"/library/metadata/{target_key}")
+        except Exception:
+            fetched = []
+
+        if fetched and isinstance(fetched[0], dict):
+            item_raw = dict(fetched[0])
+            actual_type = str(item_raw.get("type") or "").strip().lower()
+
+            # Follow hierarchy if caller asked for album/artist but provided a child track/album key
+            ancestor_key = ""
+            if clean_type == "album" and actual_type == "track":
+                ancestor_key = self._normalize_key(item_raw.get("parentRatingKey", ""))
+            elif clean_type == "artist" and actual_type in ("track", "album"):
+                ancestor_key = self._normalize_key(
+                    item_raw.get("grandparentRatingKey")
+                    if actual_type == "track"
+                    else item_raw.get("parentRatingKey")
+                )
+            if ancestor_key and ancestor_key.isdigit() and ancestor_key != target_key:
+                anc_fetched = await self._fetch_plex_items(f"/library/metadata/{ancestor_key}")
+                if anc_fetched and isinstance(anc_fetched[0], dict):
+                    item_raw = dict(anc_fetched[0])
+                    target_key = ancestor_key
+                    actual_type = str(item_raw.get("type") or clean_type).strip().lower()
+
+            item_raw["ratingKey"] = str(item_raw.get("ratingKey") or target_key)
+            if not actual_type:
+                item_raw["type"] = (
+                    resolved_hint.get("type")
+                    if resolved_hint and resolved_hint.get("type")
+                    else (clean_type if clean_type != "all" else "track")
+                )
+            return item_raw
+
+        if resolved_hint:
+            return resolved_hint
+        if target_key.isdigit():
+            return {
+                "ratingKey": target_key,
+                "type": clean_type if clean_type != "all" else "track",
+                "title": "",
+            }
+        return None
+
     async def _resolve_metadata_item(
         self,
         query_or_id: str = "",
@@ -144,206 +351,30 @@ class PlexMetadataMixin:
         resolved_hint: dict[str, Any] | None = None
 
         if not clean_q or clean_q.lower() in ("now_playing", "now playing", "current", "playing"):
-            now = await self.get_now_playing()
-            track = now.get("track")
-            if not track:
+            np_res = await self._resolve_now_playing_target(clean_type, artist_filter)
+            if np_res is None:
                 return None
-
-            if clean_type == "album":
-                parent_key = self._normalize_key(track.get("parent_rating_key", ""))
-                if parent_key and parent_key.isdigit():
-                    target_key = parent_key
-                    resolved_hint = {
-                        "ratingKey": target_key,
-                        "type": "album",
-                        "title": str(track.get("album") or ""),
-                        "parentTitle": str(track.get("artist") or ""),
-                    }
-                elif track.get("album"):
-                    clean_q = str(track["album"])
-                    if not artist_filter and track.get("artist"):
-                        artist_filter = str(track["artist"])
-                elif track.get("rating_key"):
-                    target_key = self._normalize_key(track["rating_key"])
-                    resolved_hint = {
-                        "ratingKey": target_key,
-                        "type": "track",
-                        "title": str(track.get("title") or ""),
-                    }
-            elif clean_type == "artist":
-                gp_key = self._normalize_key(
-                    track.get("grandparent_rating_key") or track.get("artist_rating_key") or ""
-                )
-                if gp_key and gp_key.isdigit():
-                    target_key = gp_key
-                    resolved_hint = {
-                        "ratingKey": target_key,
-                        "type": "artist",
-                        "title": str(track.get("artist") or ""),
-                    }
-                elif track.get("artist"):
-                    clean_q = str(track["artist"])
-                elif track.get("rating_key"):
-                    target_key = self._normalize_key(track["rating_key"])
-                    resolved_hint = {
-                        "ratingKey": target_key,
-                        "type": "track",
-                        "title": str(track.get("title") or ""),
-                    }
-            else:
-                rk = self._normalize_key(track.get("rating_key", ""))
-                if not rk:
-                    return None
-                target_key = rk
-                resolved_hint = {
-                    "ratingKey": target_key,
-                    "type": "track",
-                    "title": str(track.get("title") or ""),
-                    "originalTitle": str(track.get("artist") or ""),
-                    "parentTitle": str(track.get("album") or ""),
-                }
+            target_key, clean_q, artist_filter, resolved_hint = np_res
 
         if not target_key:
             if clean_q.isdigit():
                 target_key = clean_q
             elif clean_type == "playlist":
-                playlists = await self.get_playlists()
-                q_lower = clean_q.lower()
-                matched_pl = None
-                for p in playlists:
-                    p_title = str(p.get("title") or "").strip()
-                    if p_title.lower() == q_lower:
-                        matched_pl = p
-                        break
-                    if matched_pl is None and q_lower in p_title.lower():
-                        matched_pl = p
-                if not matched_pl or not matched_pl.get("rating_key"):
+                pl_res = await self._resolve_playlist_target(clean_q)
+                if pl_res is None:
                     return None
-                target_key = self._normalize_key(matched_pl["rating_key"])
-                resolved_hint = {
-                    "ratingKey": target_key,
-                    "type": "playlist",
-                    "title": str(matched_pl.get("title") or ""),
-                    "summary": str(matched_pl.get("summary") or ""),
-                }
+                target_key, resolved_hint = pl_res
             else:
-                candidates: list[dict[str, Any]] = []
-                if clean_type in ("all", "track", "album", "artist"):
-                    candidates = await self.search_library(
-                        clean_q,
-                        media_type=clean_type,
-                        limit=15,
-                    )
-                if not candidates:
-                    candidates = await self._search_any_plex_library(
-                        clean_q,
-                        media_type=clean_type,
-                        limit=15,
-                    )
-                if not candidates:
+                sr_res = await self._resolve_search_target(
+                    clean_q, clean_type, artist_filter, album_filter
+                )
+                if sr_res is None:
                     return None
-
-                q_lower = clean_q.lower()
-                art_lower = (artist_filter or "").strip().lower()
-                alb_lower = (album_filter or "").strip().lower()
-
-                def _score_candidate(c: dict[str, Any]) -> tuple[int, int, int, int]:
-                    c_title = str(c.get("title") or c.get("name") or "").strip().lower()
-                    c_artist = str(c.get("artist") or c.get("album_artist") or "").strip().lower()
-                    c_album = str(c.get("album") or "").strip().lower()
-                    c_type = str(c.get("media_type") or "").strip().lower()
-
-                    type_match = 1 if (clean_type == "all" or c_type == clean_type) else 0
-                    art_match = (
-                        2 if (art_lower and c_artist == art_lower)
-                        else (1 if (art_lower and art_lower in c_artist) else 0)
-                    )
-                    alb_match = (
-                        2 if (alb_lower and c_album == alb_lower)
-                        else (1 if (alb_lower and alb_lower in c_album) else 0)
-                    )
-                    title_match = 2 if c_title == q_lower else (1 if q_lower in c_title else 0)
-                    return (type_match, art_match, alb_match, title_match)
-
-                best = max(candidates, key=_score_candidate)
-                rk = self._normalize_key(best.get("rating_key", ""))
-                if not rk:
-                    return None
-                target_key = rk
-                raw_from_candidate = best.get("raw") if isinstance(best.get("raw"), dict) else {}
-                resolved_hint = {
-                    **raw_from_candidate,
-                    "ratingKey": target_key,
-                    "type": str(best.get("media_type") or (clean_type if clean_type != "all" else "track")),
-                    "title": str(best.get("title") or best.get("name") or ""),
-                }
-                if best.get("section_id"):
-                    resolved_hint["librarySectionID"] = str(best["section_id"])
+                target_key, resolved_hint = sr_res
 
         if not target_key:
             return None
-
-        if clean_type == "playlist":
-            try:
-                pl_items = await self._fetch_plex_items(f"/playlists/{target_key}")
-                if pl_items and isinstance(pl_items[0], dict):
-                    item_raw = dict(pl_items[0])
-                    item_raw["ratingKey"] = str(item_raw.get("ratingKey") or target_key)
-                    item_raw["type"] = "playlist"
-                    return item_raw
-            except Exception:
-                pass
-            return resolved_hint or {"ratingKey": target_key, "type": "playlist", "title": ""}
-
-        try:
-            fetched = await self._fetch_plex_items(f"/library/metadata/{target_key}")
-        except Exception:
-            fetched = []
-
-        if fetched and isinstance(fetched[0], dict):
-            item_raw = dict(fetched[0])
-            actual_type = str(item_raw.get("type") or "").strip().lower()
-
-            # Follow hierarchy if caller asked for album/artist but provided a child track/album key
-            if clean_type == "album" and actual_type == "track":
-                parent_key = self._normalize_key(item_raw.get("parentRatingKey", ""))
-                if parent_key and parent_key.isdigit() and parent_key != target_key:
-                    parent_fetched = await self._fetch_plex_items(f"/library/metadata/{parent_key}")
-                    if parent_fetched and isinstance(parent_fetched[0], dict):
-                        item_raw = dict(parent_fetched[0])
-                        target_key = parent_key
-                        actual_type = str(item_raw.get("type") or "album").strip().lower()
-            elif clean_type == "artist" and actual_type in ("track", "album"):
-                anc_key = self._normalize_key(
-                    item_raw.get("grandparentRatingKey")
-                    if actual_type == "track"
-                    else item_raw.get("parentRatingKey")
-                )
-                if anc_key and anc_key.isdigit() and anc_key != target_key:
-                    anc_fetched = await self._fetch_plex_items(f"/library/metadata/{anc_key}")
-                    if anc_fetched and isinstance(anc_fetched[0], dict):
-                        item_raw = dict(anc_fetched[0])
-                        target_key = anc_key
-                        actual_type = str(item_raw.get("type") or "artist").strip().lower()
-
-            item_raw["ratingKey"] = str(item_raw.get("ratingKey") or target_key)
-            if not actual_type:
-                item_raw["type"] = (
-                    resolved_hint.get("type")
-                    if resolved_hint and resolved_hint.get("type")
-                    else (clean_type if clean_type != "all" else "track")
-                )
-            return item_raw
-
-        if resolved_hint:
-            return resolved_hint
-        if target_key.isdigit():
-            return {
-                "ratingKey": target_key,
-                "type": clean_type if clean_type != "all" else "track",
-                "title": "",
-            }
-        return None
+        return await self._fetch_resolved_metadata_item(target_key, clean_type, resolved_hint)
 
     async def update_item_artwork(
         self,
@@ -586,6 +617,67 @@ class PlexMetadataMixin:
         except Exception:
             return False
 
+    async def _resolve_target_item_or_error(
+        self,
+        rating_key_or_query: str,
+        media_type: str,
+        artist_filter: str,
+        album_filter: str,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        if not self.is_configured:
+            return None, {"success": False, "error": "Plex Media Server is not configured."}
+        item_raw = await self._resolve_metadata_item(
+            query_or_id=rating_key_or_query,
+            media_type=media_type,
+            artist_filter=artist_filter,
+            album_filter=album_filter,
+        )
+        if not item_raw or not item_raw.get("ratingKey"):
+            target_desc = rating_key_or_query or "currently playing item"
+            return None, {
+                "success": False,
+                "error": f"Could not find any Plex item matching '{target_desc}'.",
+            }
+        return item_raw, None
+
+    async def _select_match_candidate(
+        self,
+        target_key: str,
+        resolved_type: str,
+        current_title: str,
+        *,
+        title: str | None,
+        year: int | None,
+        agent: str | None,
+        language: str | None,
+        match_index: int,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        search_res = await self.search_metadata_matches(
+            rating_key_or_query=target_key,
+            media_type=resolved_type,
+            title=title,
+            year=year,
+            agent=agent,
+            language=language,
+        )
+        candidates = search_res.get("matches") or []
+        if not candidates:
+            return None, {
+                "success": False,
+                "rating_key": target_key,
+                "media_type": resolved_type,
+                "error": f"No metadata agent matches found for '{title or current_title or target_key}'.",
+            }
+        idx = max(0, int(match_index or 0))
+        if idx >= len(candidates):
+            return None, {
+                "success": False,
+                "rating_key": target_key,
+                "media_type": resolved_type,
+                "error": f"Match index {idx} is out of range (found {len(candidates)} match candidate(s)).",
+            }
+        return candidates[idx], None
+
     async def fix_metadata_match(
         self,
         rating_key_or_query: str = "",
@@ -609,21 +701,11 @@ class PlexMetadataMixin:
         - Otherwise, searches `/matches` using `title`, `year`, `agent`, `language`, picks the candidate
           at `match_index` (default 0 = top match), and binds the item to that candidate.
         """
-        if not self.is_configured:
-            return {"success": False, "error": "Plex Media Server is not configured."}
-
-        item_raw = await self._resolve_metadata_item(
-            query_or_id=rating_key_or_query,
-            media_type=media_type,
-            artist_filter=artist_filter,
-            album_filter=album_filter,
+        item_raw, err = await self._resolve_target_item_or_error(
+            rating_key_or_query, media_type, artist_filter, album_filter
         )
-        if not item_raw or not item_raw.get("ratingKey"):
-            target_desc = rating_key_or_query or "currently playing item"
-            return {
-                "success": False,
-                "error": f"Could not find any Plex item matching '{target_desc}'.",
-            }
+        if err or item_raw is None:
+            return err or {"success": False, "error": "Could not resolve Plex item."}
 
         target_key = self._normalize_key(item_raw["ratingKey"])
         resolved_type = str(item_raw.get("type") or (media_type if media_type != "all" else "track")).strip().lower()
@@ -652,31 +734,18 @@ class PlexMetadataMixin:
         chosen_score: int | None = None
 
         if not chosen_guid:
-            search_res = await self.search_metadata_matches(
-                rating_key_or_query=target_key,
-                media_type=resolved_type,
+            picked, pick_err = await self._select_match_candidate(
+                target_key,
+                resolved_type,
+                current_title,
                 title=title,
                 year=year,
                 agent=agent,
                 language=language,
+                match_index=match_index,
             )
-            candidates = search_res.get("matches") or []
-            if not candidates:
-                return {
-                    "success": False,
-                    "rating_key": target_key,
-                    "media_type": resolved_type,
-                    "error": f"No metadata agent matches found for '{title or current_title or target_key}'.",
-                }
-            idx = max(0, int(match_index or 0))
-            if idx >= len(candidates):
-                return {
-                    "success": False,
-                    "rating_key": target_key,
-                    "media_type": resolved_type,
-                    "error": f"Match index {idx} is out of range (found {len(candidates)} match candidate(s)).",
-                }
-            picked = candidates[idx]
+            if pick_err or picked is None:
+                return pick_err or {"success": False, "rating_key": target_key, "media_type": resolved_type}
             chosen_guid = str(picked.get("guid") or "").strip()
             if not chosen_name:
                 chosen_name = str(picked.get("name") or "").strip()
@@ -685,10 +754,7 @@ class PlexMetadataMixin:
             chosen_score = picked.get("score")
 
         ok = await self.apply_metadata_match(
-            target_key,
-            guid=chosen_guid,
-            name=chosen_name,
-            year=chosen_year,
+            target_key, guid=chosen_guid, name=chosen_name, year=chosen_year
         )
         if not ok:
             return {
@@ -711,6 +777,358 @@ class PlexMetadataMixin:
             "matched_score": chosen_score,
             "agent": self.resolve_agent_identifier(agent) or None,
         }
+
+    async def _update_playlist_metadata(
+        self,
+        target_key: str,
+        resolved_type: str,
+        title: str | None,
+        summary: str | None,
+    ) -> tuple[list[str], dict[str, Any] | None]:
+        pl_params: dict[str, str] = {}
+        updated_fields: list[str] = []
+        if title is not None:
+            pl_params["title"] = str(title).strip()
+            updated_fields.append("title")
+        if summary is not None:
+            pl_params["summary"] = str(summary).strip()
+            updated_fields.append("summary")
+
+        if not pl_params:
+            return updated_fields, None
+
+        session = await self._get_http_session()
+        encoded_pl = urllib.parse.urlencode(pl_params)
+        pl_url = f"{self.plex_url}/playlists/{target_key}?{encoded_pl}"
+        try:
+            async with session.put(pl_url, headers=self._plex_headers()) as resp:
+                if resp.status not in (200, 201, 204):
+                    return updated_fields, {
+                        "success": False,
+                        "rating_key": target_key,
+                        "media_type": resolved_type,
+                        "error": f"Plex returned HTTP {resp.status} while updating playlist [#{target_key}].",
+                    }
+        except Exception as exc:
+            return updated_fields, {
+                "success": False,
+                "rating_key": target_key,
+                "media_type": resolved_type,
+                "error": f"Failed to update playlist [#{target_key}]: {exc}",
+            }
+        return updated_fields, None
+
+    @staticmethod
+    def _build_scalar_metadata_params(
+        resolved_type: str,
+        lock_flag: str,
+        *,
+        title: str | None,
+        sort_title: str | None,
+        original_title: str | None,
+        artist: str | None,
+        album_artist: str | None,
+        album: str | None,
+        summary: str | None,
+        tagline: str | None,
+        year: int | None,
+        originally_available_at: str | None,
+        studio: str | None,
+        track_number: int | None,
+        disc_number: int | None,
+        content_rating: str | None,
+    ) -> tuple[dict[str, str], list[str]]:
+        params: dict[str, str] = {}
+        updated_fields: list[str] = []
+
+        def _set_scalar(plex_field: str, val: Any, label: str) -> None:
+            params[f"{plex_field}.value"] = str(val)
+            params[f"{plex_field}.locked"] = lock_flag
+            if label not in updated_fields:
+                updated_fields.append(label)
+
+        effective_title = title
+        if effective_title is None and resolved_type == "artist" and (artist is not None or album_artist is not None):
+            effective_title = artist if artist is not None else album_artist
+        elif effective_title is None and resolved_type == "album" and album is not None:
+            effective_title = album
+
+        if effective_title is not None:
+            _set_scalar("title", str(effective_title).strip(), "title")
+        if sort_title is not None:
+            _set_scalar("titleSort", str(sort_title).strip(), "sort_title")
+
+        if original_title is not None:
+            _set_scalar("originalTitle", str(original_title).strip(), "original_title")
+        elif artist is not None and resolved_type != "artist":
+            if resolved_type == "album":
+                _set_scalar("artist.title", str(artist).strip(), "artist")
+            else:
+                _set_scalar("originalTitle", str(artist).strip(), "artist")
+
+        if album_artist is not None and resolved_type != "artist":
+            _set_scalar("artist.title", str(album_artist).strip(), "album_artist")
+        if album is not None and resolved_type == "track":
+            _set_scalar("album.title", str(album).strip(), "album")
+        if summary is not None:
+            _set_scalar("summary", str(summary).strip(), "summary")
+        if tagline is not None:
+            _set_scalar("tagline", str(tagline).strip(), "tagline")
+
+        if originally_available_at is not None:
+            clean_date = str(originally_available_at).strip()
+            _set_scalar("originallyAvailableAt", clean_date, "release_date")
+            if year is None and len(clean_date) >= 4 and clean_date[:4].isdigit():
+                _set_scalar("year", int(clean_date[:4]), "year")
+
+        if year is not None:
+            _set_scalar("year", int(year), "year")
+        if studio is not None:
+            _set_scalar("studio", str(studio).strip(), "studio")
+        if track_number is not None:
+            _set_scalar("index", int(track_number), "track_number")
+        if disc_number is not None:
+            _set_scalar("parentIndex", int(disc_number), "disc_number")
+        if content_rating is not None:
+            _set_scalar("contentRating", str(content_rating).strip(), "content_rating")
+
+        return params, updated_fields
+
+    @staticmethod
+    def _build_tag_metadata_params(
+        item_raw: dict[str, Any],
+        lock_flag: str,
+        tag_inputs: list[tuple[str, list[str] | None, list[str] | None]],
+        replace_tags: bool,
+    ) -> tuple[dict[str, str], list[str]]:
+        params: dict[str, str] = {}
+        updated_fields: list[str] = []
+
+        for prop_name, add_list, rem_list in tag_inputs:
+            if add_list is None and not rem_list:
+                continue
+            plex_tag, json_key = PLEX_TAG_CONFIG[prop_name]
+            clean_add = [str(x).strip() for x in (add_list or []) if str(x).strip()]
+            clean_rem = [str(x).strip() for x in (rem_list or []) if str(x).strip()]
+
+            if replace_tags and add_list is not None:
+                existing_raw = item_raw.get(json_key) or []
+                existing_tags: list[str] = []
+                if isinstance(existing_raw, list):
+                    for entry in existing_raw:
+                        if isinstance(entry, dict) and entry.get("tag"):
+                            existing_tags.append(str(entry["tag"]).strip())
+                        elif isinstance(entry, str) and entry.strip():
+                            existing_tags.append(entry.strip())
+                add_lower = {t.lower() for t in clean_add}
+                for old_tag in existing_tags:
+                    if old_tag.lower() not in add_lower and old_tag not in clean_rem:
+                        clean_rem.append(old_tag)
+
+            for idx, val in enumerate(clean_add):
+                params[f"{plex_tag}[{idx}].tag.tag"] = val
+            if clean_rem:
+                params[f"{plex_tag}[].tag.tag-"] = ",".join(clean_rem)
+
+            if clean_add or clean_rem or (replace_tags and add_list is not None):
+                params[f"{plex_tag}.locked"] = lock_flag
+                if prop_name not in updated_fields:
+                    updated_fields.append(prop_name)
+
+        return params, updated_fields
+
+    @staticmethod
+    def _apply_unlock_field_params(
+        params: dict[str, str],
+        updated_fields: list[str],
+        unlock_fields: list[str] | None,
+    ) -> None:
+        if not unlock_fields:
+            return
+        for raw_f in unlock_fields:
+            clean_f = str(raw_f or "").strip().lower()
+            if not clean_f:
+                continue
+            plex_f = PLEX_FIELD_LOCK_ALIASES.get(clean_f, str(raw_f).strip())
+            params[f"{plex_f}.locked"] = "0"
+        if "unlocked_fields" not in updated_fields:
+            updated_fields.append("unlocked_fields")
+
+    async def _put_library_metadata_params(
+        self,
+        target_key: str,
+        resolved_type: str,
+        item_raw: dict[str, Any],
+        params: dict[str, str],
+    ) -> dict[str, Any] | None:
+        type_id = PLEX_MEDIA_TYPE_IDS.get(resolved_type, 10)
+        section_id = str(
+            item_raw.get("librarySectionID") or item_raw.get("sectionID") or ""
+        ).strip()
+        if not section_id and resolved_type in ("track", "album", "artist"):
+            sec = await self.get_music_section_id()
+            if sec:
+                section_id = str(sec)
+
+        session = await self._get_http_session()
+        put_ok = False
+        last_status = 0
+
+        if section_id:
+            sec_params = {
+                "type": str(type_id),
+                "id": target_key,
+                "includeExternalMedia": "1",
+                **params,
+            }
+            sec_url = f"{self.plex_url}/library/sections/{section_id}/all?{urllib.parse.urlencode(sec_params)}"
+            try:
+                async with session.put(sec_url, headers=self._plex_headers()) as resp:
+                    last_status = resp.status
+                    if resp.status in (200, 201, 204):
+                        put_ok = True
+            except Exception:
+                pass
+
+        if not put_ok:
+            meta_params = {"type": str(type_id), "id": target_key, **params}
+            meta_url = f"{self.plex_url}/library/metadata/{target_key}?{urllib.parse.urlencode(meta_params)}"
+            try:
+                async with session.put(meta_url, headers=self._plex_headers()) as resp:
+                    last_status = resp.status
+                    if resp.status in (200, 201, 204):
+                        put_ok = True
+            except Exception as exc:
+                return {
+                    "success": False,
+                    "rating_key": target_key,
+                    "media_type": resolved_type,
+                    "error": f"Failed to update metadata on Plex item [#{target_key}]: {exc}",
+                }
+
+        if not put_ok:
+            return {
+                "success": False,
+                "rating_key": target_key,
+                "media_type": resolved_type,
+                "error": f"Plex returned HTTP {last_status} when updating metadata for [#{target_key}].",
+            }
+        return None
+
+    async def _apply_metadata_artwork_updates(
+        self,
+        target_key: str,
+        resolved_type: str,
+        updated_fields: list[str],
+        *,
+        poster_url: str | None,
+        poster_bytes: bytes | None,
+        poster_content_type: str,
+        background_art_url: str | None,
+        background_art_bytes: bytes | None,
+        background_art_content_type: str,
+    ) -> dict[str, Any] | None:
+        artwork_specs = (
+            (poster_url, poster_bytes, poster_content_type, "poster", "poster", "poster/cover"),
+            (
+                background_art_url,
+                background_art_bytes,
+                background_art_content_type,
+                "art",
+                "background_art",
+                "background",
+            ),
+        )
+        for img_url, img_bytes, content_type, art_type, field_name, label in artwork_specs:
+            if not (img_url or img_bytes):
+                continue
+            ok = await self.update_item_artwork(
+                target_key,
+                image_url=img_url,
+                image_bytes=img_bytes,
+                content_type=content_type,
+                artwork_type=art_type,
+            )
+            if not ok:
+                return {
+                    "success": False,
+                    "rating_key": target_key,
+                    "media_type": resolved_type,
+                    "error": f"Failed to update {label} artwork for Plex item [#{target_key}].",
+                }
+            if field_name not in updated_fields:
+                updated_fields.append(field_name)
+        return None
+
+    async def _apply_metadata_match_update(
+        self,
+        target_key: str,
+        resolved_type: str,
+        current_title: str,
+        title: str | None,
+        year: int | None,
+        updated_fields: list[str],
+        *,
+        match_guid: str | None,
+        match_name: str | None,
+        match_year: int | None,
+        match_agent: str | None,
+        match_language: str | None,
+        auto_match: bool,
+        unmatch: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        if unmatch:
+            unmatch_ok = await self.unmatch_item_metadata(target_key)
+            if not unmatch_ok:
+                return {}, {
+                    "success": False,
+                    "rating_key": target_key,
+                    "media_type": resolved_type,
+                    "error": f"Failed to unmatch Plex item [#{target_key}].",
+                }
+            if "unmatch" not in updated_fields:
+                updated_fields.append("unmatch")
+            return {}, None
+
+        if not (match_guid or auto_match or match_agent):
+            return {}, None
+
+        fix_res = await self.fix_metadata_match(
+            rating_key_or_query=target_key,
+            media_type=resolved_type,
+            guid=match_guid,
+            name=match_name,
+            title=match_name or title or current_title,
+            year=match_year if match_year is not None else year,
+            agent=match_agent,
+            language=match_language,
+        )
+        if not fix_res.get("success"):
+            return {}, fix_res
+        if "agent_match" not in updated_fields:
+            updated_fields.append("agent_match")
+        return {
+            "matched_guid": fix_res.get("matched_guid"),
+            "matched_name": fix_res.get("matched_name"),
+            "matched_year": fix_res.get("matched_year"),
+        }, None
+
+    @staticmethod
+    def _compute_final_metadata_title(
+        resolved_type: str,
+        current_title: str,
+        title: str | None,
+        artist: str | None,
+        album: str | None,
+        matched_info: dict[str, Any],
+    ) -> str:
+        if title is not None:
+            return str(title).strip()
+        if resolved_type == "artist" and artist is not None:
+            return str(artist).strip()
+        if resolved_type == "album" and album is not None:
+            return str(album).strip()
+        return matched_info.get("matched_name") or current_title
 
     async def update_metadata(
         self,
@@ -776,21 +1194,11 @@ class PlexMetadataMixin:
         Modify metadata fields, tags, ratings, field locks, and artwork for content
         (tracks, albums, artists, playlists, movies, shows, episodes) on Plex Media Server.
         """
-        if not self.is_configured:
-            return {"success": False, "error": "Plex Media Server is not configured."}
-
-        item_raw = await self._resolve_metadata_item(
-            query_or_id=rating_key_or_query,
-            media_type=media_type,
-            artist_filter=artist_filter,
-            album_filter=album_filter,
+        item_raw, err = await self._resolve_target_item_or_error(
+            rating_key_or_query, media_type, artist_filter, album_filter
         )
-        if not item_raw or not item_raw.get("ratingKey"):
-            target_desc = rating_key_or_query or "currently playing item"
-            return {
-                "success": False,
-                "error": f"Could not find any Plex item matching '{target_desc}'.",
-            }
+        if err or item_raw is None:
+            return err or {"success": False, "error": "Could not resolve Plex item."}
 
         target_key = self._normalize_key(item_raw["ratingKey"])
         resolved_type = str(item_raw.get("type") or (media_type if media_type != "all" else "track")).strip().lower()
@@ -799,102 +1207,35 @@ class PlexMetadataMixin:
 
         current_title = str(item_raw.get("title") or "").strip()
         lock_flag = "1" if lock_fields else "0"
-
-        params: dict[str, str] = {}
         updated_fields: list[str] = []
 
-        def _set_scalar(plex_field: str, val: Any, label: str) -> None:
-            params[f"{plex_field}.value"] = str(val)
-            params[f"{plex_field}.locked"] = lock_flag
-            if label not in updated_fields:
-                updated_fields.append(label)
-
-        # 1. Handle playlist edits separately if the target is a playlist
         if resolved_type == "playlist":
-            pl_params: dict[str, str] = {}
-            if title is not None:
-                pl_params["title"] = str(title).strip()
-                updated_fields.append("title")
-            if summary is not None:
-                pl_params["summary"] = str(summary).strip()
-                updated_fields.append("summary")
-
-            if pl_params:
-                session = await self._get_http_session()
-                encoded_pl = urllib.parse.urlencode(pl_params)
-                pl_url = f"{self.plex_url}/playlists/{target_key}?{encoded_pl}"
-                try:
-                    async with session.put(pl_url, headers=self._plex_headers()) as resp:
-                        if resp.status not in (200, 201, 204):
-                            return {
-                                "success": False,
-                                "rating_key": target_key,
-                                "media_type": resolved_type,
-                                "error": f"Plex returned HTTP {resp.status} while updating playlist [#{target_key}].",
-                            }
-                except Exception as exc:
-                    return {
-                        "success": False,
-                        "rating_key": target_key,
-                        "media_type": resolved_type,
-                        "error": f"Failed to update playlist [#{target_key}]: {exc}",
-                    }
+            updated_fields, pl_err = await self._update_playlist_metadata(
+                target_key, resolved_type, title, summary
+            )
+            if pl_err:
+                return pl_err
         else:
-            # 2. Scalar fields for library items
-            effective_title = title
-            if effective_title is None and resolved_type == "artist" and (artist is not None or album_artist is not None):
-                effective_title = artist if artist is not None else album_artist
-            elif effective_title is None and resolved_type == "album" and album is not None:
-                effective_title = album
+            params, scalar_fields = self._build_scalar_metadata_params(
+                resolved_type,
+                lock_flag,
+                title=title,
+                sort_title=sort_title,
+                original_title=original_title,
+                artist=artist,
+                album_artist=album_artist,
+                album=album,
+                summary=summary,
+                tagline=tagline,
+                year=year,
+                originally_available_at=originally_available_at,
+                studio=studio,
+                track_number=track_number,
+                disc_number=disc_number,
+                content_rating=content_rating,
+            )
+            updated_fields.extend(scalar_fields)
 
-            if effective_title is not None:
-                _set_scalar("title", str(effective_title).strip(), "title")
-
-            if sort_title is not None:
-                _set_scalar("titleSort", str(sort_title).strip(), "sort_title")
-
-            if original_title is not None:
-                _set_scalar("originalTitle", str(original_title).strip(), "original_title")
-            elif artist is not None and resolved_type != "artist":
-                if resolved_type == "album":
-                    _set_scalar("artist.title", str(artist).strip(), "artist")
-                else:
-                    _set_scalar("originalTitle", str(artist).strip(), "artist")
-
-            if album_artist is not None and resolved_type != "artist":
-                _set_scalar("artist.title", str(album_artist).strip(), "album_artist")
-
-            if album is not None and resolved_type == "track":
-                _set_scalar("album.title", str(album).strip(), "album")
-
-            if summary is not None:
-                _set_scalar("summary", str(summary).strip(), "summary")
-
-            if tagline is not None:
-                _set_scalar("tagline", str(tagline).strip(), "tagline")
-
-            if originally_available_at is not None:
-                clean_date = str(originally_available_at).strip()
-                _set_scalar("originallyAvailableAt", clean_date, "release_date")
-                if year is None and len(clean_date) >= 4 and clean_date[:4].isdigit():
-                    _set_scalar("year", int(clean_date[:4]), "year")
-
-            if year is not None:
-                _set_scalar("year", int(year), "year")
-
-            if studio is not None:
-                _set_scalar("studio", str(studio).strip(), "studio")
-
-            if track_number is not None:
-                _set_scalar("index", int(track_number), "track_number")
-
-            if disc_number is not None:
-                _set_scalar("parentIndex", int(disc_number), "disc_number")
-
-            if content_rating is not None:
-                _set_scalar("contentRating", str(content_rating).strip(), "content_rating")
-
-            # 3. Tag / multi-value array fields
             tag_inputs: list[tuple[str, list[str] | None, list[str] | None]] = [
                 ("genres", genres, remove_genres),
                 ("styles", styles, remove_styles),
@@ -907,114 +1248,23 @@ class PlexMetadataMixin:
                 ("writers", writers, remove_writers),
                 ("producers", producers, remove_producers),
             ]
+            tag_params, tag_fields = self._build_tag_metadata_params(
+                item_raw, lock_flag, tag_inputs, replace_tags
+            )
+            params.update(tag_params)
+            for field in tag_fields:
+                if field not in updated_fields:
+                    updated_fields.append(field)
 
-            for prop_name, add_list, rem_list in tag_inputs:
-                if add_list is None and not rem_list:
-                    continue
-                plex_tag, json_key = PLEX_TAG_CONFIG[prop_name]
-                clean_add = [str(x).strip() for x in (add_list or []) if str(x).strip()]
-                clean_rem = [str(x).strip() for x in (rem_list or []) if str(x).strip()]
+            self._apply_unlock_field_params(params, updated_fields, unlock_fields)
 
-                if replace_tags and add_list is not None:
-                    existing_raw = item_raw.get(json_key) or []
-                    existing_tags: list[str] = []
-                    if isinstance(existing_raw, list):
-                        for entry in existing_raw:
-                            if isinstance(entry, dict) and entry.get("tag"):
-                                existing_tags.append(str(entry["tag"]).strip())
-                            elif isinstance(entry, str) and entry.strip():
-                                existing_tags.append(entry.strip())
-                    add_lower = {t.lower() for t in clean_add}
-                    for old_tag in existing_tags:
-                        if old_tag.lower() not in add_lower and old_tag not in clean_rem:
-                            clean_rem.append(old_tag)
-
-                for idx, val in enumerate(clean_add):
-                    params[f"{plex_tag}[{idx}].tag.tag"] = val
-
-                if clean_rem:
-                    params[f"{plex_tag}[].tag.tag-"] = ",".join(clean_rem)
-
-                if clean_add or clean_rem or (replace_tags and add_list is not None):
-                    params[f"{plex_tag}.locked"] = lock_flag
-                    if prop_name not in updated_fields:
-                        updated_fields.append(prop_name)
-
-            # 4. Explicit field unlocking
-            if unlock_fields:
-                for raw_f in unlock_fields:
-                    clean_f = str(raw_f or "").strip().lower()
-                    if not clean_f:
-                        continue
-                    plex_f = PLEX_FIELD_LOCK_ALIASES.get(clean_f, str(raw_f).strip())
-                    params[f"{plex_f}.locked"] = "0"
-                if "unlocked_fields" not in updated_fields:
-                    updated_fields.append("unlocked_fields")
-
-            # Execute PUT to Plex if we have field/tag/lock updates
             if params:
-                type_id = PLEX_MEDIA_TYPE_IDS.get(resolved_type, 10)
-                section_id = str(
-                    item_raw.get("librarySectionID")
-                    or item_raw.get("sectionID")
-                    or ""
-                ).strip()
-                if not section_id and resolved_type in ("track", "album", "artist"):
-                    sec = await self.get_music_section_id()
-                    if sec:
-                        section_id = str(sec)
+                put_err = await self._put_library_metadata_params(
+                    target_key, resolved_type, item_raw, params
+                )
+                if put_err:
+                    return put_err
 
-                session = await self._get_http_session()
-                put_ok = False
-                last_status = 0
-
-                if section_id:
-                    sec_params = {
-                        "type": str(type_id),
-                        "id": target_key,
-                        "includeExternalMedia": "1",
-                        **params,
-                    }
-                    encoded_sec = urllib.parse.urlencode(sec_params)
-                    sec_url = f"{self.plex_url}/library/sections/{section_id}/all?{encoded_sec}"
-                    try:
-                        async with session.put(sec_url, headers=self._plex_headers()) as resp:
-                            last_status = resp.status
-                            if resp.status in (200, 201, 204):
-                                put_ok = True
-                    except Exception:
-                        pass
-
-                if not put_ok:
-                    meta_params = {
-                        "type": str(type_id),
-                        "id": target_key,
-                        **params,
-                    }
-                    encoded_meta = urllib.parse.urlencode(meta_params)
-                    meta_url = f"{self.plex_url}/library/metadata/{target_key}?{encoded_meta}"
-                    try:
-                        async with session.put(meta_url, headers=self._plex_headers()) as resp:
-                            last_status = resp.status
-                            if resp.status in (200, 201, 204):
-                                put_ok = True
-                    except Exception as exc:
-                        return {
-                            "success": False,
-                            "rating_key": target_key,
-                            "media_type": resolved_type,
-                            "error": f"Failed to update metadata on Plex item [#{target_key}]: {exc}",
-                        }
-
-                if not put_ok:
-                    return {
-                        "success": False,
-                        "rating_key": target_key,
-                        "media_type": resolved_type,
-                        "error": f"Plex returned HTTP {last_status} when updating metadata for [#{target_key}].",
-                    }
-
-        # 5. User rating update
         if user_rating is not None:
             rated = await self.rate_item(target_key, float(user_rating))
             if not rated:
@@ -1027,79 +1277,38 @@ class PlexMetadataMixin:
             if "user_rating" not in updated_fields:
                 updated_fields.append("user_rating")
 
-        # 6. Poster / Cover Art update
-        if poster_url or poster_bytes:
-            poster_ok = await self.update_item_artwork(
-                target_key,
-                image_url=poster_url,
-                image_bytes=poster_bytes,
-                content_type=poster_content_type,
-                artwork_type="poster",
-            )
-            if not poster_ok:
-                return {
-                    "success": False,
-                    "rating_key": target_key,
-                    "media_type": resolved_type,
-                    "error": f"Failed to update poster/cover artwork for Plex item [#{target_key}].",
-                }
-            if "poster" not in updated_fields:
-                updated_fields.append("poster")
+        art_err = await self._apply_metadata_artwork_updates(
+            target_key,
+            resolved_type,
+            updated_fields,
+            poster_url=poster_url,
+            poster_bytes=poster_bytes,
+            poster_content_type=poster_content_type,
+            background_art_url=background_art_url,
+            background_art_bytes=background_art_bytes,
+            background_art_content_type=background_art_content_type,
+        )
+        if art_err:
+            return art_err
 
-        # 7. Background Art / Backdrop update
-        if background_art_url or background_art_bytes:
-            art_ok = await self.update_item_artwork(
-                target_key,
-                image_url=background_art_url,
-                image_bytes=background_art_bytes,
-                content_type=background_art_content_type,
-                artwork_type="art",
-            )
-            if not art_ok:
-                return {
-                    "success": False,
-                    "rating_key": target_key,
-                    "media_type": resolved_type,
-                    "error": f"Failed to update background artwork for Plex item [#{target_key}].",
-                }
-            if "background_art" not in updated_fields:
-                updated_fields.append("background_art")
+        matched_info, match_err = await self._apply_metadata_match_update(
+            target_key,
+            resolved_type,
+            current_title,
+            title,
+            year,
+            updated_fields,
+            match_guid=match_guid,
+            match_name=match_name,
+            match_year=match_year,
+            match_agent=match_agent,
+            match_language=match_language,
+            auto_match=auto_match,
+            unmatch=unmatch,
+        )
+        if match_err:
+            return match_err
 
-        # 8. Optional Fix Match / Agent Association or Unmatch
-        matched_info: dict[str, Any] = {}
-        if unmatch:
-            unmatch_ok = await self.unmatch_item_metadata(target_key)
-            if not unmatch_ok:
-                return {
-                    "success": False,
-                    "rating_key": target_key,
-                    "media_type": resolved_type,
-                    "error": f"Failed to unmatch Plex item [#{target_key}].",
-                }
-            if "unmatch" not in updated_fields:
-                updated_fields.append("unmatch")
-        elif match_guid or auto_match or match_agent:
-            fix_res = await self.fix_metadata_match(
-                rating_key_or_query=target_key,
-                media_type=resolved_type,
-                guid=match_guid,
-                name=match_name,
-                title=match_name or title or current_title,
-                year=match_year if match_year is not None else year,
-                agent=match_agent,
-                language=match_language,
-            )
-            if not fix_res.get("success"):
-                return fix_res
-            matched_info = {
-                "matched_guid": fix_res.get("matched_guid"),
-                "matched_name": fix_res.get("matched_name"),
-                "matched_year": fix_res.get("matched_year"),
-            }
-            if "agent_match" not in updated_fields:
-                updated_fields.append("agent_match")
-
-        # 9. Optional metadata refresh
         if refresh_metadata:
             ref_ok = await self.refresh_item_metadata(target_key)
             if not ref_ok:
@@ -1121,18 +1330,8 @@ class PlexMetadataMixin:
             }
 
         self.invalidate_metadata_cache(target_key)
-        final_title = (
-            str(title).strip()
-            if title is not None
-            else (
-                str(artist).strip()
-                if (resolved_type == "artist" and artist is not None)
-                else (
-                    str(album).strip()
-                    if (resolved_type == "album" and album is not None)
-                    else (matched_info.get("matched_name") or current_title)
-                )
-            )
+        final_title = self._compute_final_metadata_title(
+            resolved_type, current_title, title, artist, album, matched_info
         )
 
         result_payload: dict[str, Any] = {

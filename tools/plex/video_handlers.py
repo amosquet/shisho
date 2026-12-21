@@ -9,6 +9,124 @@ from tools.plex.common import (
     format_duration_mmss,
 )
 
+def _format_progress_summary(item: dict) -> str:
+    progress_ms = int(item.get("progress_ms") or 0)
+    duration_ms = int(item.get("duration_ms") or 0)
+    pct = float(item.get("progress_percent") or 0.0)
+    if duration_ms > 0:
+        return f"{format_duration_mmss(progress_ms)} / {format_duration_mmss(duration_ms)} ({pct:.1f}%)"
+    return "Unknown duration"
+
+
+def _format_music_status_lines(status: dict, crate: dict | None) -> list[str]:
+    lines: list[str] = []
+    state = status.get("state", "stopped")
+    is_playing = bool(status.get("is_playing"))
+    track = status.get("track")
+
+    if not track:
+        lines.append(
+            "Plex is configured and reachable, but nothing is currently playing and no recent track was found."
+        )
+    else:
+        title = track.get("title") or "Untitled Track"
+        artist = track.get("artist") or "Unknown Artist"
+        album = track.get("album") or ""
+        year = track.get("year")
+        player = track.get("player") or "Plex"
+        audio_quality = track.get("audio_quality") or ""
+        album_str = f" — Album: {album}" + (f" ({year})" if year else "") if album else ""
+        quality_str = f" [{audio_quality}]" if audio_quality else ""
+
+        if is_playing or state == "paused":
+            state_label = "Playing" if state == "playing" else state.capitalize()
+            lines.append(f"Plex Status: {state_label} on {player}{quality_str}")
+            lines.append(f"Track: \"{title}\" by {artist}{album_str}")
+            lines.append(f"Progress: {_format_progress_summary(track)}")
+        else:
+            lines.append("Plex Status: Idle (nothing actively streaming right now)")
+            lines.append(f"Last Played Track: \"{title}\" by {artist}{album_str}{quality_str}")
+        if track.get("file_path"):
+            lines.append(f"File: `{track['file_path']}`")
+
+    if crate:
+        top_albums = crate.get("top_albums") or []
+        recent_tracks = crate.get("recent_tracks") or []
+        if top_albums:
+            top_summary = ", ".join(
+                f"\"{a.get('title')}\" by {a.get('artist')} ({a.get('view_count', 0)} plays)"
+                for a in top_albums[:5]
+            )
+            lines.append(f"Top Rotation: {top_summary}")
+        if recent_tracks:
+            recent_summary = ", ".join(
+                f"\"{t.get('title')}\" by {t.get('artist')}"
+                for t in recent_tracks[:5]
+            )
+            lines.append(f"Recently Played: {recent_summary}")
+    return lines
+
+
+def _format_video_status_lines(
+    video_status: dict,
+    watch_history: dict | None,
+    media_type: str,
+    include_history: bool,
+    has_music_lines: bool,
+) -> list[str]:
+    v_state = video_status.get("state", "stopped")
+    v_active = bool(video_status.get("is_playing")) or v_state in ("paused", "buffering")
+    v_item = video_status.get("item")
+    on_deck = (watch_history or {}).get("on_deck") or []
+    recently_watched = (watch_history or {}).get("recently_watched") or []
+
+    should_show = (
+        media_type == "video"
+        or v_active
+        or bool(v_item)
+        or (include_history and bool(on_deck or recently_watched))
+    )
+    if not should_show:
+        return []
+
+    lines: list[str] = [""] if has_music_lines else []
+    if not v_item:
+        if media_type == "video":
+            lines.append(
+                "Plex is configured and reachable, but nothing is currently being watched and no recent video was found."
+            )
+    else:
+        v_label = _format_video_label(v_item)
+        v_player = v_item.get("player") or "Plex"
+        v_quality = f" [{v_item['video_quality']}]" if v_item.get("video_quality") else ""
+        if v_active:
+            v_state_label = "Playing" if v_state == "playing" else v_state.capitalize()
+            lines.append(f"Plex Video Status: {v_state_label} on {v_player}{v_quality}")
+            lines.append(f"Watching: {v_label}")
+            lines.append(f"Progress: {_format_progress_summary(v_item)}")
+        else:
+            last_ts = _format_timestamp(v_item.get("last_watched_at"))
+            ts_str = f" (last watched {last_ts})" if last_ts else ""
+            if media_type == "video":
+                lines.append("Plex Video Status: Idle (nothing actively watching right now)")
+            lines.append(f"Last Watched: {v_label}{v_quality}{ts_str}")
+        if v_item.get("file_path"):
+            lines.append(f"File: `{v_item['file_path']}`")
+
+    if watch_history:
+        if on_deck:
+            od_parts = []
+            for item in on_deck[:5]:
+                lbl = _format_video_label(item)
+                pct = float(item.get("progress_percent") or 0.0)
+                od_parts.append(f"{lbl} ({pct:.0f}%)" if pct > 0 else lbl)
+            lines.append(f"On Deck / Continue Watching: {', '.join(od_parts)}")
+        if recently_watched:
+            rw_parts = [_format_video_label(item) for item in recently_watched[:5]]
+            lines.append(f"Recently Watched: {', '.join(rw_parts)}")
+    return lines
+
+
 async def handle_get_plex_status(bot, args: dict, user_id: str) -> str:
     """Handler for the get_plex_status AI tool."""
     raw = args or {}
@@ -39,138 +157,18 @@ async def handle_get_plex_status(bot, args: dict, user_id: str) -> str:
         "are missing from the environment)."
     )
 
-    if media_type == "video":
-        if not video_status or not video_status.get("configured"):
-            return unconfigured_msg
-    elif media_type == "music":
-        if not status or not status.get("configured"):
-            return unconfigured_msg
-    else:
-        music_ok = bool(status and status.get("configured"))
-        video_ok = bool(video_status and video_status.get("configured"))
-        if not music_ok and not video_ok:
-            return unconfigured_msg
+    music_ok = bool(status and status.get("configured"))
+    video_ok = bool(video_status and video_status.get("configured"))
+    if (media_type == "video" and not video_ok) or (media_type == "music" and not music_ok) or (media_type == "all" and not music_ok and not video_ok):
+        return unconfigured_msg
 
     lines: list[str] = []
-
-    if status and status.get("configured"):
-        state = status.get("state", "stopped")
-        is_playing = bool(status.get("is_playing"))
-        track = status.get("track")
-
-        if not track:
-            lines.append("Plex is configured and reachable, but nothing is currently playing and no recent track was found.")
-        else:
-            title = track.get("title") or "Untitled Track"
-            artist = track.get("artist") or "Unknown Artist"
-            album = track.get("album") or ""
-            year = track.get("year")
-            player = track.get("player") or "Plex"
-            audio_quality = track.get("audio_quality") or ""
-            progress_ms = int(track.get("progress_ms") or 0)
-            duration_ms = int(track.get("duration_ms") or 0)
-            pct = float(track.get("progress_percent") or 0.0)
-
-            album_str = f" — Album: {album}" + (f" ({year})" if year else "") if album else ""
-            quality_str = f" [{audio_quality}]" if audio_quality else ""
-            prog_str = (
-                f"{format_duration_mmss(progress_ms)} / {format_duration_mmss(duration_ms)} ({pct:.1f}%)"
-                if duration_ms > 0
-                else "Unknown duration"
-            )
-
-            if is_playing or state == "paused":
-                state_label = "Playing" if state == "playing" else state.capitalize()
-                lines.append(f"Plex Status: {state_label} on {player}{quality_str}")
-                lines.append(f"Track: \"{title}\" by {artist}{album_str}")
-                lines.append(f"Progress: {prog_str}")
-                if track.get("file_path"):
-                    lines.append(f"File: `{track['file_path']}`")
-            else:
-                lines.append("Plex Status: Idle (nothing actively streaming right now)")
-                lines.append(f"Last Played Track: \"{title}\" by {artist}{album_str}{quality_str}")
-                if track.get("file_path"):
-                    lines.append(f"File: `{track['file_path']}`")
-
-        if crate:
-            top_albums = crate.get("top_albums") or []
-            recent_tracks = crate.get("recent_tracks") or []
-            if top_albums:
-                top_summary = ", ".join(
-                    f"\"{a.get('title')}\" by {a.get('artist')} ({a.get('view_count', 0)} plays)"
-                    for a in top_albums[:5]
-                )
-                lines.append(f"Top Rotation: {top_summary}")
-            if recent_tracks:
-                recent_summary = ", ".join(
-                    f"\"{t.get('title')}\" by {t.get('artist')}"
-                    for t in recent_tracks[:5]
-                )
-                lines.append(f"Recently Played: {recent_summary}")
-
-    if video_status and video_status.get("configured"):
-        v_state = video_status.get("state", "stopped")
-        v_is_playing = bool(video_status.get("is_playing"))
-        v_active = v_is_playing or v_state in ("paused", "buffering")
-        v_item = video_status.get("item")
-        on_deck = (watch_history or {}).get("on_deck") or []
-        recently_watched = (watch_history or {}).get("recently_watched") or []
-
-        should_show_video = (
-            media_type == "video"
-            or v_active
-            or bool(v_item)
-            or (include_history and bool(on_deck or recently_watched))
+    if music_ok and status is not None:
+        lines.extend(_format_music_status_lines(status, crate))
+    if video_ok and video_status is not None:
+        lines.extend(
+            _format_video_status_lines(video_status, watch_history, media_type, include_history, bool(lines))
         )
-        if should_show_video:
-            if lines:
-                lines.append("")
-            if not v_item:
-                if media_type == "video":
-                    lines.append("Plex is configured and reachable, but nothing is currently being watched and no recent video was found.")
-            else:
-                v_label = _format_video_label(v_item)
-                v_player = v_item.get("player") or "Plex"
-                v_quality = f" [{v_item['video_quality']}]" if v_item.get("video_quality") else ""
-                v_prog_ms = int(v_item.get("progress_ms") or 0)
-                v_dur_ms = int(v_item.get("duration_ms") or 0)
-                v_pct = float(v_item.get("progress_percent") or 0.0)
-                v_prog_str = (
-                    f"{format_duration_mmss(v_prog_ms)} / {format_duration_mmss(v_dur_ms)} ({v_pct:.1f}%)"
-                    if v_dur_ms > 0
-                    else "Unknown duration"
-                )
-                if v_active:
-                    v_state_label = "Playing" if v_state == "playing" else v_state.capitalize()
-                    lines.append(f"Plex Video Status: {v_state_label} on {v_player}{v_quality}")
-                    lines.append(f"Watching: {v_label}")
-                    lines.append(f"Progress: {v_prog_str}")
-                    if v_item.get("file_path"):
-                        lines.append(f"File: `{v_item['file_path']}`")
-                else:
-                    last_ts = _format_timestamp(v_item.get("last_watched_at"))
-                    ts_str = f" (last watched {last_ts})" if last_ts else ""
-                    if media_type == "video":
-                        lines.append("Plex Video Status: Idle (nothing actively watching right now)")
-                    lines.append(f"Last Watched: {v_label}{v_quality}{ts_str}")
-                    if v_item.get("file_path"):
-                        lines.append(f"File: `{v_item['file_path']}`")
-
-            if watch_history:
-                if on_deck:
-                    od_parts = []
-                    for item in on_deck[:5]:
-                        lbl = _format_video_label(item)
-                        pct = float(item.get("progress_percent") or 0.0)
-                        if pct > 0:
-                            od_parts.append(f"{lbl} ({pct:.0f}%)")
-                        else:
-                            od_parts.append(lbl)
-                    lines.append(f"On Deck / Continue Watching: {', '.join(od_parts)}")
-                if recently_watched:
-                    rw_parts = [_format_video_label(item) for item in recently_watched[:5]]
-                    lines.append(f"Recently Watched: {', '.join(rw_parts)}")
-
     return "\n".join(lines)
 
 
@@ -308,6 +306,89 @@ async def handle_search_plex_video(bot, args: dict, user_id: str) -> str:
     return "\n".join(lines)
 
 
+def _format_video_metadata_lines(item: dict) -> list[str]:
+    m_type = str(item.get("media_type") or "video").strip().lower()
+    lbl = _format_video_label(item)
+    quality = f" [{item['video_quality']}]" if item.get("video_quality") else ""
+    lines = [f"**{lbl}**{quality}"]
+
+    meta_bits = [f"Type: {m_type.capitalize()}", f"Key: #{item.get('rating_key') or 'N/A'}"]
+    if item.get("content_rating"):
+        meta_bits.append(f"Rated: {item['content_rating']}")
+    if item.get("duration_ms"):
+        meta_bits.append(f"Runtime: {format_duration_mmss(item['duration_ms'])}")
+    lines.append(" • ".join(meta_bits))
+
+    for key, label in (
+        ("originally_available_at", "Release Date"),
+        ("studio", "Studio"),
+        ("library_section", "Library"),
+    ):
+        if item.get(key):
+            lines.append(f"{label}: {item[key]}")
+
+    ratings = []
+    if item.get("rating") is not None:
+        ratings.append(f"Critic/Plex: {item['rating']}")
+    if item.get("audience_rating") is not None:
+        ratings.append(f"Audience: {item['audience_rating']}")
+    if item.get("user_rating") is not None:
+        ratings.append(f"User: {item['user_rating']:g}/5 stars")
+    if ratings:
+        lines.append(f"Ratings: {' | '.join(ratings)}")
+
+    watch_parts = [_format_video_watch_status(item)]
+    last_ts = _format_timestamp(item.get("last_watched_at"))
+    if last_ts:
+        watch_parts.append(f"Last Watched: {last_ts}")
+    lines.append(f"Status: {' • '.join(watch_parts)}")
+
+    for key, label in (("genres", "Genres"), ("directors", "Directors"), ("writers", "Writers")):
+        if item.get(key):
+            lines.append(f"{label}: {', '.join(item[key])}")
+    if item.get("cast"):
+        lines.append(f"Cast: {', '.join(item['cast'][:10])}")
+    if item.get("file_path"):
+        lines.append(f"File: `{item['file_path']}`")
+    if item.get("tagline"):
+        lines.append(f"Tagline: *{item['tagline']}*")
+    if item.get("summary"):
+        lines.append(f"Summary: {item['summary']}")
+    return lines
+
+
+def _format_video_children_lines(item: dict) -> list[str]:
+    lines: list[str] = []
+    seasons = item.get("seasons") or []
+    if seasons:
+        lines.append(f"\nSeasons ({len(seasons)}):")
+        for s in seasons:
+            s_title = s.get("title") or (
+                f"Season {s['season_number']}" if s.get("season_number") is not None else "Season"
+            )
+            ep_cnt = int(s.get("episode_count") or 0)
+            w_cnt = int(s.get("watched_episode_count") or 0)
+            s_status = "Watched" if s.get("watched") else f"{w_cnt}/{ep_cnt} eps watched"
+            lines.append(f"- [Season #{s.get('rating_key') or 'N/A'}] **{s_title}** • {s_status}")
+
+    episodes = item.get("episodes") or []
+    if episodes:
+        lines.append(f"\nEpisodes ({len(episodes)}):")
+        for ep in episodes:
+            code = ep.get("episode_code") or f"E{int(ep.get('episode_number') or 0):02d}"
+            dur = format_duration_mmss(ep.get("duration_ms") or 0)
+            w_flag = "Watched" if ep.get("watched") else "Unwatched"
+            plays = int(ep.get("view_count") or 0)
+            if plays > 1:
+                w_flag = f"Watched ({plays}x)"
+            ts = _format_timestamp(ep.get("last_watched_at"))
+            ts_str = f" • {ts}" if ts else ""
+            lines.append(
+                f"- [Episode #{ep.get('rating_key') or 'N/A'}] {code} — \"{ep.get('title') or 'Untitled'}\" ({dur}) • {w_flag}{ts_str}"
+            )
+    return lines
+
+
 async def handle_get_plex_video_details(bot, args: dict, user_id: str) -> str:
     """Handler for the get_plex_video_details AI tool."""
     raw = args or {}
@@ -329,81 +410,8 @@ async def handle_get_plex_video_details(bot, args: dict, user_id: str) -> str:
     if not isinstance(details_raw, dict) or not details_raw:
         return f"Movie, show, season, or episode not found in Plex for '{query_or_id}'."
 
-    item = details_raw
-    m_type = str(item.get("media_type") or "video").strip().lower()
-    lbl = _format_video_label(item)
-    quality = f" [{item['video_quality']}]" if item.get("video_quality") else ""
-    lines = [f"**{lbl}**{quality}"]
-
-    meta_bits = [f"Type: {m_type.capitalize()}", f"Key: #{item.get('rating_key') or 'N/A'}"]
-    if item.get("content_rating"):
-        meta_bits.append(f"Rated: {item['content_rating']}")
-    if item.get("duration_ms"):
-        meta_bits.append(f"Runtime: {format_duration_mmss(item['duration_ms'])}")
-    lines.append(" • ".join(meta_bits))
-
-    if item.get("originally_available_at"):
-        lines.append(f"Release Date: {item['originally_available_at']}")
-    if item.get("studio"):
-        lines.append(f"Studio: {item['studio']}")
-    if item.get("library_section"):
-        lines.append(f"Library: {item['library_section']}")
-
-    ratings = []
-    if item.get("rating") is not None:
-        ratings.append(f"Critic/Plex: {item['rating']}")
-    if item.get("audience_rating") is not None:
-        ratings.append(f"Audience: {item['audience_rating']}")
-    if item.get("user_rating") is not None:
-        ratings.append(f"User: {item['user_rating']:g}/5 stars")
-    if ratings:
-        lines.append(f"Ratings: {' | '.join(ratings)}")
-
-    watch_parts = [_format_video_watch_status(item)]
-    last_ts = _format_timestamp(item.get("last_watched_at"))
-    if last_ts:
-        watch_parts.append(f"Last Watched: {last_ts}")
-    lines.append(f"Status: {' • '.join(watch_parts)}")
-
-    if item.get("genres"):
-        lines.append(f"Genres: {', '.join(item['genres'])}")
-    if item.get("directors"):
-        lines.append(f"Directors: {', '.join(item['directors'])}")
-    if item.get("writers"):
-        lines.append(f"Writers: {', '.join(item['writers'])}")
-    if item.get("cast"):
-        lines.append(f"Cast: {', '.join(item['cast'][:10])}")
-    if item.get("file_path"):
-        lines.append(f"File: `{item['file_path']}`")
-    if item.get("tagline"):
-        lines.append(f"Tagline: *{item['tagline']}*")
-    if item.get("summary"):
-        lines.append(f"Summary: {item['summary']}")
-
-    seasons = item.get("seasons") or []
-    if seasons:
-        lines.append(f"\nSeasons ({len(seasons)}):")
-        for s in seasons:
-            s_title = s.get("title") or (f"Season {s['season_number']}" if s.get("season_number") is not None else "Season")
-            ep_cnt = int(s.get("episode_count") or 0)
-            w_cnt = int(s.get("watched_episode_count") or 0)
-            s_status = "Watched" if s.get("watched") else f"{w_cnt}/{ep_cnt} eps watched"
-            lines.append(f"- [Season #{s.get('rating_key') or 'N/A'}] **{s_title}** • {s_status}")
-
-    episodes = item.get("episodes") or []
-    if episodes:
-        lines.append(f"\nEpisodes ({len(episodes)}):")
-        for ep in episodes:
-            code = ep.get("episode_code") or f"E{int(ep.get('episode_number') or 0):02d}"
-            dur = format_duration_mmss(ep.get("duration_ms") or 0)
-            w_flag = "Watched" if ep.get("watched") else "Unwatched"
-            plays = int(ep.get("view_count") or 0)
-            if plays > 1:
-                w_flag = f"Watched ({plays}x)"
-            ts = _format_timestamp(ep.get("last_watched_at"))
-            ts_str = f" • {ts}" if ts else ""
-            lines.append(f"- [Episode #{ep.get('rating_key') or 'N/A'}] {code} — \"{ep.get('title') or 'Untitled'}\" ({dur}) • {w_flag}{ts_str}")
-
+    lines = _format_video_metadata_lines(details_raw)
+    lines.extend(_format_video_children_lines(details_raw))
     return "\n".join(lines)
 
 

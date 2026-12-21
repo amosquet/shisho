@@ -7,6 +7,85 @@ from tools.plex.common import (
 )
 from utils.plex.client import normalize_plex_key
 
+_METADATA_EDIT_KEYS = (
+    "title", "sort_title", "original_title", "artist", "album_artist", "album",
+    "summary", "tagline", "year", "release_date", "originally_available_at",
+    "studio", "track_number", "disc_number", "content_rating", "user_rating",
+    "genres", "remove_genres", "styles", "remove_styles", "moods", "remove_moods",
+    "collections", "remove_collections", "labels", "remove_labels",
+    "countries", "remove_countries", "similar_artists", "remove_similar_artists",
+    "directors", "remove_directors", "writers", "remove_writers",
+    "producers", "remove_producers", "poster_url", "cover_url",
+    "background_art_url", "art_url", "unlock_fields",
+    "match_guid", "match_agent",
+)
+
+
+async def _resolve_playlist_track_keys(
+    monitor, track_keys: list, track_queries: list
+) -> list[str]:
+    keys: list[str] = []
+    seen: set[str] = set()
+    for k in track_keys:
+        nk = normalize_plex_key(k)
+        if nk.isdigit() and nk not in seen:
+            seen.add(nk)
+            keys.append(nk)
+    for q in track_queries or []:
+        clean_q = normalize_plex_key(q)
+        if not clean_q:
+            continue
+        if clean_q.isdigit():
+            if clean_q not in seen:
+                seen.add(clean_q)
+                keys.append(clean_q)
+        else:
+            sr = await monitor.search_library(clean_q, media_type="track", limit=1)
+            if sr and sr[0].get("rating_key"):
+                rk = str(sr[0]["rating_key"])
+                if rk not in seen:
+                    seen.add(rk)
+                    keys.append(rk)
+    return keys
+
+
+async def _resolve_playlist_rating_key(monitor, playlist_id: str) -> str | None:
+    if playlist_id.isdigit():
+        return playlist_id
+    pl_info = await monitor.get_playlist_details(playlist_id)
+    return pl_info["rating_key"] if pl_info else None
+
+
+def _format_playlist_list(playlists: list[dict]) -> str:
+    lines = [f"Found {len(playlists)} Plex audio playlist(s):"]
+    for p in playlists:
+        dur = format_duration_mmss(p.get("duration_ms") or 0)
+        smart = " [Smart]" if p.get("smart") else ""
+        lines.append(
+            f"- [#{p.get('rating_key')}] **{p.get('title')}** ({p.get('track_count', 0)} tracks, {dur}){smart}"
+        )
+    return "\n".join(lines)
+
+
+def _format_playlist_details(pl: dict) -> str:
+    total_dur = format_duration_mmss(pl.get("duration_ms") or 0)
+    lines = [
+        f"**{pl.get('title')}** (Key: #{pl.get('rating_key')})",
+        f"Total Tracks: {pl.get('track_count', 0)} • Duration: {total_dur}",
+    ]
+    if pl.get("summary"):
+        lines.append(f"Description: {pl['summary']}")
+    tracks = pl.get("tracks") or []
+    if tracks:
+        lines.append("\nTracks:")
+        for t in tracks:
+            dur = format_duration_mmss(t.get("duration_ms") or 0)
+            lines.append(
+                f"{t.get('index', 0)}. \"{t.get('title')}\" by {t.get('artist')} ({dur}) [#{t.get('rating_key')}]"
+            )
+    return "\n".join(lines)
+
+
 async def handle_manage_plex_playlist(bot, args: dict, user_id: str) -> str:
     """Handler for the manage_plex_playlist AI tool."""
     raw = args or {}
@@ -17,75 +96,29 @@ async def handle_manage_plex_playlist(bot, args: dict, user_id: str) -> str:
     track_keys = raw.get("track_keys") or []
     track_queries = raw.get("track_queries") or []
 
-    # Mutating actions check
     if action in ("create", "add", "edit", "update", "delete"):
         if not await _is_authorized_plex_admin(bot, user_id):
             return "Permission Denied: Only the bot owner or authorized users can create, modify, or delete Plex playlists."
 
     async with _monitor_session(bot) as monitor:
-        async def _resolve_all_track_keys() -> list[str]:
-            keys: list[str] = []
-            seen: set[str] = set()
-            for k in track_keys:
-                nk = normalize_plex_key(k)
-                if nk.isdigit() and nk not in seen:
-                    seen.add(nk)
-                    keys.append(nk)
-            if track_queries:
-                for q in track_queries:
-                    clean_q = normalize_plex_key(q)
-                    if not clean_q:
-                        continue
-                    if clean_q.isdigit():
-                        if clean_q not in seen:
-                            seen.add(clean_q)
-                            keys.append(clean_q)
-                    else:
-                        sr = await monitor.search_library(clean_q, media_type="track", limit=1)
-                        if sr and sr[0].get("rating_key"):
-                            rk = str(sr[0]["rating_key"])
-                            if rk not in seen:
-                                seen.add(rk)
-                                keys.append(rk)
-            return keys
-
         if action == "list":
             playlists = await monitor.get_playlists()
             if not playlists:
                 return "No audio playlists found on Plex."
-            lines = [f"Found {len(playlists)} Plex audio playlist(s):"]
-            for p in playlists:
-                dur = format_duration_mmss(p.get("duration_ms") or 0)
-                smart = " [Smart]" if p.get("smart") else ""
-                lines.append(f"- [#{p.get('rating_key')}] **{p.get('title')}** ({p.get('track_count', 0)} tracks, {dur}){smart}")
-            return "\n".join(lines)
+            return _format_playlist_list(playlists)
 
-        elif action == "view":
+        if action == "view":
             if not playlist_id:
                 return "Error: 'playlist_id' (ratingKey or title) is required to view a playlist."
             pl = await monitor.get_playlist_details(playlist_id)
             if not pl:
                 return f"Playlist '{playlist_id}' not found on Plex."
-            total_dur = format_duration_mmss(pl.get("duration_ms") or 0)
-            lines = [
-                f"**{pl.get('title')}** (Key: #{pl.get('rating_key')})",
-                f"Total Tracks: {pl.get('track_count', 0)} • Duration: {total_dur}",
-            ]
-            if pl.get("summary"):
-                lines.append(f"Description: {pl['summary']}")
-            tracks = pl.get("tracks") or []
-            if tracks:
-                lines.append("\nTracks:")
-                for t in tracks:
-                    dur = format_duration_mmss(t.get("duration_ms") or 0)
-                    lines.append(f"{t.get('index', 0)}. \"{t.get('title')}\" by {t.get('artist')} ({dur}) [#{t.get('rating_key')}]")
-            return "\n".join(lines)
+            return _format_playlist_details(pl)
 
-        elif action == "create":
+        if action == "create":
             if not title:
                 return "Error: 'title' is required to create a new playlist."
-
-            resolved_keys = await _resolve_all_track_keys()
+            resolved_keys = await _resolve_playlist_track_keys(monitor, track_keys, track_queries)
             created = await monitor.create_playlist(title=title, track_keys=resolved_keys)
             if not created:
                 return f"Failed to create Plex playlist '{title}'."
@@ -93,29 +126,21 @@ async def handle_manage_plex_playlist(bot, args: dict, user_id: str) -> str:
             cnt = created.get("track_count", len(resolved_keys))
             return f"Successfully created Plex audio playlist **{title}** [#{k}] with {cnt} track(s)."
 
-        elif action == "add":
+        if action == "add":
             if not playlist_id:
                 return "Error: 'playlist_id' is required to add tracks."
-            resolved_keys = await _resolve_all_track_keys()
-
+            resolved_keys = await _resolve_playlist_track_keys(monitor, track_keys, track_queries)
             if not resolved_keys:
                 return "Error: Please provide at least one valid track_keys (ratingKey) or track_queries."
-
-            # Resolve playlist rating key if name was passed
-            target_pl_key = playlist_id
-            if not target_pl_key.isdigit():
-                pl_info = await monitor.get_playlist_details(target_pl_key)
-                if pl_info:
-                    target_pl_key = pl_info["rating_key"]
-                else:
-                    return f"Playlist '{playlist_id}' not found."
-
+            target_pl_key = await _resolve_playlist_rating_key(monitor, playlist_id)
+            if not target_pl_key:
+                return f"Playlist '{playlist_id}' not found."
             ok = await monitor.add_to_playlist(target_pl_key, resolved_keys)
             if not ok:
                 return f"Failed to add tracks to playlist [#{target_pl_key}]."
             return f"Successfully added {len(resolved_keys)} track(s) to playlist [#{target_pl_key}]."
 
-        elif action in ("edit", "update"):
+        if action in ("edit", "update"):
             if not playlist_id:
                 return "Error: 'playlist_id' is required to edit a playlist."
             if not title and summary is None:
@@ -133,17 +158,12 @@ async def handle_manage_plex_playlist(bot, args: dict, user_id: str) -> str:
                 f"[#{res.get('rating_key')}] (updated: {', '.join(res.get('updated_fields', []))})."
             )
 
-        elif action == "delete":
+        if action == "delete":
             if not playlist_id:
                 return "Error: 'playlist_id' is required to delete a playlist."
-            target_pl_key = playlist_id
-            if not target_pl_key.isdigit():
-                pl_info = await monitor.get_playlist_details(target_pl_key)
-                if pl_info:
-                    target_pl_key = pl_info["rating_key"]
-                else:
-                    return f"Playlist '{playlist_id}' not found."
-
+            target_pl_key = await _resolve_playlist_rating_key(monitor, playlist_id)
+            if not target_pl_key:
+                return f"Playlist '{playlist_id}' not found."
             ok = await monitor.delete_playlist(target_pl_key)
             if not ok:
                 return f"Failed to delete playlist [#{target_pl_key}]."
@@ -185,170 +205,80 @@ def _extract_image_from_context(context: dict | None) -> tuple[str, bytes, str] 
     return None
 
 
-async def handle_update_plex_metadata(
-    bot, args: dict, user_id: str, context: dict | None = None
-) -> str:
-    """Handler for the update_plex_metadata AI tool."""
-    if not await _is_authorized_plex_admin(bot, user_id):
-        return "Permission Denied: Only the bot owner or authorized users can modify metadata on the Plex Media Server."
-
-    raw = args or {}
-    query_or_id = str(raw.get("query_or_id") or "").strip()
-    media_type = str(raw.get("media_type") or "all").strip().lower()
-    artist_filter = str(raw.get("artist_filter") or "").strip()
-    album_filter = str(raw.get("album_filter") or "").strip()
-
-    def _opt_str(key: str) -> str | None:
-        if key not in raw or raw[key] is None:
-            return None
-        return str(raw[key]).strip()
-
-    def _opt_int(key: str) -> tuple[int | None, str | None]:
-        if key not in raw or raw[key] is None or raw[key] == "":
-            return None, None
-        try:
-            return int(raw[key]), None
-        except (ValueError, TypeError):
-            return None, f"Error: '{key}' must be an integer."
-
-    def _opt_float(key: str) -> tuple[float | None, str | None]:
-        if key not in raw or raw[key] is None or raw[key] == "":
-            return None, None
-        try:
-            return float(raw[key]), None
-        except (ValueError, TypeError):
-            return None, f"Error: '{key}' must be a number."
-
-    def _opt_str_list(key: str) -> list[str] | None:
-        if key not in raw or raw[key] is None:
-            return None
-        val = raw[key]
-        if isinstance(val, str):
-            return [s.strip() for s in val.split(",") if s.strip()]
-        if isinstance(val, list):
-            return [str(s).strip() for s in val if str(s).strip()]
+def _parse_opt_str(raw: dict, key: str) -> str | None:
+    if key not in raw or raw[key] is None:
         return None
+    return str(raw[key]).strip()
 
-    year, err = _opt_int("year")
-    if err:
-        return err
-    track_number, err = _opt_int("track_number")
-    if err:
-        return err
-    disc_number, err = _opt_int("disc_number")
-    if err:
-        return err
-    user_rating, err = _opt_float("user_rating")
-    if err:
-        return err
-    match_year, err = _opt_int("match_year")
-    if err:
-        return err
 
-    poster_url = _opt_str("poster_url") or _opt_str("cover_url")
-    background_art_url = _opt_str("background_art_url") or _opt_str("art_url")
+def _parse_opt_int(
+    raw: dict, key: str, fallback_key: str | None = None, error_key: str | None = None
+) -> tuple[int | None, str | None]:
+    val = raw.get(key)
+    if val is None and fallback_key is not None:
+        val = raw.get(fallback_key)
+    if val is None or val == "":
+        return None, None
+    try:
+        return int(val), None
+    except (ValueError, TypeError):
+        return None, f"Error: '{error_key or key}' must be an integer."
+
+
+def _parse_opt_float(raw: dict, key: str) -> tuple[float | None, str | None]:
+    if key not in raw or raw[key] is None or raw[key] == "":
+        return None, None
+    try:
+        return float(raw[key]), None
+    except (ValueError, TypeError):
+        return None, f"Error: '{key}' must be a number."
+
+
+def _parse_opt_str_list(raw: dict, key: str) -> list[str] | None:
+    if key not in raw or raw[key] is None:
+        return None
+    val = raw[key]
+    if isinstance(val, str):
+        return [s.strip() for s in val.split(",") if s.strip()]
+    if isinstance(val, list):
+        return [str(s).strip() for s in val if str(s).strip()]
+    return None
+
+
+def _has_non_attachment_metadata_edits(raw: dict) -> bool:
+    return (
+        any(raw.get(k) is not None for k in _METADATA_EDIT_KEYS)
+        or bool(raw.get("refresh_metadata"))
+        or bool(raw.get("auto_match"))
+        or bool(raw.get("unmatch"))
+    )
+
+
+def _extract_attached_artwork(
+    raw: dict, context: dict | None
+) -> tuple[bytes | None, str, bytes | None, str, str | None]:
     use_attached_image = bool(raw.get("use_attached_image", False))
     artwork_target = str(raw.get("artwork_target") or "poster").strip().lower()
-
-    poster_bytes: bytes | None = None
-    poster_ct = "image/jpeg"
-    art_bytes: bytes | None = None
-    art_ct = "image/jpeg"
-
     attached_img = _extract_image_from_context(context)
-    has_other_edits = any(
-        raw.get(k) is not None
-        for k in (
-            "title", "sort_title", "original_title", "artist", "album_artist", "album",
-            "summary", "tagline", "year", "release_date", "originally_available_at",
-            "studio", "track_number", "disc_number", "content_rating", "user_rating",
-            "genres", "remove_genres", "styles", "remove_styles", "moods", "remove_moods",
-            "collections", "remove_collections", "labels", "remove_labels",
-            "countries", "remove_countries", "similar_artists", "remove_similar_artists",
-            "directors", "remove_directors", "writers", "remove_writers",
-            "producers", "remove_producers", "poster_url", "cover_url",
-            "background_art_url", "art_url", "unlock_fields",
-            "match_guid", "match_agent",
-        )
-    ) or bool(raw.get("refresh_metadata")) or bool(raw.get("auto_match")) or bool(raw.get("unmatch"))
 
-    if use_attached_image or (attached_img is not None and not has_other_edits):
+    if use_attached_image or (attached_img is not None and not _has_non_attachment_metadata_edits(raw)):
         if not attached_img:
-            return "Error: 'use_attached_image' was set, but no image attachment was found in the message or reply."
+            return (
+                None,
+                "image/jpeg",
+                None,
+                "image/jpeg",
+                "Error: 'use_attached_image' was set, but no image attachment was found in the message or reply.",
+            )
         _, img_data, img_ct = attached_img
         if artwork_target in ("art", "backdrop", "background"):
-            art_bytes = img_data
-            art_ct = img_ct
-        else:
-            poster_bytes = img_data
-            poster_ct = img_ct
+            return None, "image/jpeg", img_data, img_ct, None
+        return img_data, img_ct, None, "image/jpeg", None
 
-    lock_fields = True if raw.get("lock_fields") is None else bool(raw.get("lock_fields"))
-    replace_tags = bool(raw.get("replace_tags", False))
-    refresh_metadata = bool(raw.get("refresh_metadata", False))
-    auto_match = bool(raw.get("auto_match", False))
-    unmatch = bool(raw.get("unmatch", False))
+    return None, "image/jpeg", None, "image/jpeg", None
 
-    async with _monitor_session(bot) as monitor:
-        res = await monitor.update_metadata(
-            rating_key_or_query=query_or_id,
-            media_type=media_type,
-            artist_filter=artist_filter,
-            album_filter=album_filter,
-            title=_opt_str("title"),
-            sort_title=_opt_str("sort_title"),
-            original_title=_opt_str("original_title"),
-            artist=_opt_str("artist"),
-            album_artist=_opt_str("album_artist"),
-            album=_opt_str("album"),
-            summary=_opt_str("summary"),
-            tagline=_opt_str("tagline"),
-            year=year,
-            originally_available_at=_opt_str("release_date") or _opt_str("originally_available_at"),
-            studio=_opt_str("studio"),
-            track_number=track_number,
-            disc_number=disc_number,
-            content_rating=_opt_str("content_rating"),
-            user_rating=user_rating,
-            genres=_opt_str_list("genres"),
-            remove_genres=_opt_str_list("remove_genres"),
-            styles=_opt_str_list("styles"),
-            remove_styles=_opt_str_list("remove_styles"),
-            moods=_opt_str_list("moods"),
-            remove_moods=_opt_str_list("remove_moods"),
-            collections=_opt_str_list("collections"),
-            remove_collections=_opt_str_list("remove_collections"),
-            labels=_opt_str_list("labels"),
-            remove_labels=_opt_str_list("remove_labels"),
-            countries=_opt_str_list("countries"),
-            remove_countries=_opt_str_list("remove_countries"),
-            similar_artists=_opt_str_list("similar_artists"),
-            remove_similar_artists=_opt_str_list("remove_similar_artists"),
-            directors=_opt_str_list("directors"),
-            remove_directors=_opt_str_list("remove_directors"),
-            writers=_opt_str_list("writers"),
-            remove_writers=_opt_str_list("remove_writers"),
-            producers=_opt_str_list("producers"),
-            remove_producers=_opt_str_list("remove_producers"),
-            replace_tags=replace_tags,
-            poster_url=poster_url,
-            poster_bytes=poster_bytes,
-            poster_content_type=poster_ct,
-            background_art_url=background_art_url,
-            background_art_bytes=art_bytes,
-            background_art_content_type=art_ct,
-            lock_fields=lock_fields,
-            unlock_fields=_opt_str_list("unlock_fields"),
-            refresh_metadata=refresh_metadata,
-            match_guid=_opt_str("match_guid"),
-            match_name=_opt_str("match_name"),
-            match_year=match_year,
-            match_agent=_opt_str("match_agent"),
-            match_language=_opt_str("match_language"),
-            auto_match=auto_match,
-            unmatch=unmatch,
-        )
 
+def _format_update_metadata_result(res: dict) -> str:
     if not res.get("success"):
         return f"Error: {res.get('error') or 'Failed to update Plex metadata.'}"
 
@@ -362,14 +292,129 @@ async def handle_update_plex_metadata(
     if prev_title and prev_title != item_title:
         title_display = f"**{item_title}** (was *{prev_title}*)"
 
-    match_suffix = ""
-    if res.get("matched_guid"):
-        match_suffix = f" [Matched GUID: `{res['matched_guid']}`]"
-
+    match_suffix = f" [Matched GUID: `{res['matched_guid']}`]" if res.get("matched_guid") else ""
     return (
         f"Successfully updated Plex {m_type} [#{rk}] {title_display} "
         f"(modified: {', '.join(updated)}).{match_suffix}"
     )
+
+
+async def handle_update_plex_metadata(
+    bot, args: dict, user_id: str, context: dict | None = None
+) -> str:
+    """Handler for the update_plex_metadata AI tool."""
+    if not await _is_authorized_plex_admin(bot, user_id):
+        return "Permission Denied: Only the bot owner or authorized users can modify metadata on the Plex Media Server."
+
+    raw = args or {}
+    year, err = _parse_opt_int(raw, "year")
+    if err:
+        return err
+    track_number, err = _parse_opt_int(raw, "track_number")
+    if err:
+        return err
+    disc_number, err = _parse_opt_int(raw, "disc_number")
+    if err:
+        return err
+    user_rating, err = _parse_opt_float(raw, "user_rating")
+    if err:
+        return err
+    match_year, err = _parse_opt_int(raw, "match_year")
+    if err:
+        return err
+
+    poster_bytes, poster_ct, art_bytes, art_ct, img_err = _extract_attached_artwork(raw, context)
+    if img_err:
+        return img_err
+
+    async with _monitor_session(bot) as monitor:
+        res = await monitor.update_metadata(
+            rating_key_or_query=str(raw.get("query_or_id") or "").strip(),
+            media_type=str(raw.get("media_type") or "all").strip().lower(),
+            artist_filter=str(raw.get("artist_filter") or "").strip(),
+            album_filter=str(raw.get("album_filter") or "").strip(),
+            title=_parse_opt_str(raw, "title"),
+            sort_title=_parse_opt_str(raw, "sort_title"),
+            original_title=_parse_opt_str(raw, "original_title"),
+            artist=_parse_opt_str(raw, "artist"),
+            album_artist=_parse_opt_str(raw, "album_artist"),
+            album=_parse_opt_str(raw, "album"),
+            summary=_parse_opt_str(raw, "summary"),
+            tagline=_parse_opt_str(raw, "tagline"),
+            year=year,
+            originally_available_at=(
+                _parse_opt_str(raw, "release_date") or _parse_opt_str(raw, "originally_available_at")
+            ),
+            studio=_parse_opt_str(raw, "studio"),
+            track_number=track_number,
+            disc_number=disc_number,
+            content_rating=_parse_opt_str(raw, "content_rating"),
+            user_rating=user_rating,
+            genres=_parse_opt_str_list(raw, "genres"),
+            remove_genres=_parse_opt_str_list(raw, "remove_genres"),
+            styles=_parse_opt_str_list(raw, "styles"),
+            remove_styles=_parse_opt_str_list(raw, "remove_styles"),
+            moods=_parse_opt_str_list(raw, "moods"),
+            remove_moods=_parse_opt_str_list(raw, "remove_moods"),
+            collections=_parse_opt_str_list(raw, "collections"),
+            remove_collections=_parse_opt_str_list(raw, "remove_collections"),
+            labels=_parse_opt_str_list(raw, "labels"),
+            remove_labels=_parse_opt_str_list(raw, "remove_labels"),
+            countries=_parse_opt_str_list(raw, "countries"),
+            remove_countries=_parse_opt_str_list(raw, "remove_countries"),
+            similar_artists=_parse_opt_str_list(raw, "similar_artists"),
+            remove_similar_artists=_parse_opt_str_list(raw, "remove_similar_artists"),
+            directors=_parse_opt_str_list(raw, "directors"),
+            remove_directors=_parse_opt_str_list(raw, "remove_directors"),
+            writers=_parse_opt_str_list(raw, "writers"),
+            remove_writers=_parse_opt_str_list(raw, "remove_writers"),
+            producers=_parse_opt_str_list(raw, "producers"),
+            remove_producers=_parse_opt_str_list(raw, "remove_producers"),
+            replace_tags=bool(raw.get("replace_tags", False)),
+            poster_url=_parse_opt_str(raw, "poster_url") or _parse_opt_str(raw, "cover_url"),
+            poster_bytes=poster_bytes,
+            poster_content_type=poster_ct,
+            background_art_url=(
+                _parse_opt_str(raw, "background_art_url") or _parse_opt_str(raw, "art_url")
+            ),
+            background_art_bytes=art_bytes,
+            background_art_content_type=art_ct,
+            lock_fields=True if raw.get("lock_fields") is None else bool(raw.get("lock_fields")),
+            unlock_fields=_parse_opt_str_list(raw, "unlock_fields"),
+            refresh_metadata=bool(raw.get("refresh_metadata", False)),
+            match_guid=_parse_opt_str(raw, "match_guid"),
+            match_name=_parse_opt_str(raw, "match_name"),
+            match_year=match_year,
+            match_agent=_parse_opt_str(raw, "match_agent"),
+            match_language=_parse_opt_str(raw, "match_language"),
+            auto_match=bool(raw.get("auto_match", False)),
+            unmatch=bool(raw.get("unmatch", False)),
+        )
+
+    return _format_update_metadata_result(res)
+
+
+def _format_match_candidates(res: dict) -> str:
+    matches = res.get("matches") or []
+    m_type = str(res.get("media_type") or "item").capitalize()
+    rk = res.get("rating_key") or "N/A"
+    item_title = res.get("title") or f"#{rk}"
+    agent_str = f" (Agent: `{res['agent']}`)" if res.get("agent") else ""
+
+    if not matches:
+        return f"No metadata agent matches found for Plex {m_type} [#{rk}] **{item_title}**{agent_str}."
+
+    lines = [
+        f"Found {len(matches)} Fix Match candidate(s) for Plex {m_type} [#{rk}] **{item_title}**{agent_str}:"
+    ]
+    for m in matches[:15]:
+        yr = f" ({m['year']})" if m.get("year") else ""
+        sc = f" • Score: {m['score']}%" if m.get("score") is not None else ""
+        summ = f" — {m['summary'][:120]}" if m.get("summary") else ""
+        lines.append(
+            f"{m.get('index', 0)}. **{m.get('name')}**{yr}{sc} • GUID: `{m.get('guid')}`{summ}"
+        )
+    return "\n".join(lines)
 
 
 async def handle_match_plex_media(bot, args: dict, user_id: str) -> str:
@@ -385,20 +430,13 @@ async def handle_match_plex_media(bot, args: dict, user_id: str) -> str:
     agent = str(raw.get("agent") or "").strip() or None
     language = str(raw.get("language") or "").strip() or None
 
-    search_year: int | None = None
-    raw_year = raw.get("search_year") if raw.get("search_year") is not None else raw.get("year")
-    if raw_year is not None and raw_year != "":
-        try:
-            search_year = int(raw_year)
-        except (ValueError, TypeError):
-            return "Error: 'search_year' must be an integer."
-
-    match_index = 0
-    if raw.get("match_index") is not None and raw.get("match_index") != "":
-        try:
-            match_index = int(raw["match_index"])
-        except (ValueError, TypeError):
-            return "Error: 'match_index' must be an integer."
+    search_year, err = _parse_opt_int(raw, "search_year", fallback_key="year", error_key="search_year")
+    if err:
+        return err
+    raw_match_index, err = _parse_opt_int(raw, "match_index")
+    if err:
+        return err
+    match_index = 0 if raw_match_index is None else raw_match_index
 
     if action in ("match", "apply", "auto", "unmatch"):
         if not await _is_authorized_plex_admin(bot, user_id):
@@ -418,29 +456,9 @@ async def handle_match_plex_media(bot, args: dict, user_id: str) -> str:
             )
             if not res.get("success"):
                 return f"Error: {res.get('error') or 'Failed to search Plex metadata matches.'}"
+            return _format_match_candidates(res)
 
-            matches = res.get("matches") or []
-            m_type = str(res.get("media_type") or "item").capitalize()
-            rk = res.get("rating_key") or "N/A"
-            item_title = res.get("title") or f"#{rk}"
-            agent_str = f" (Agent: `{res['agent']}`)" if res.get("agent") else ""
-
-            if not matches:
-                return f"No metadata agent matches found for Plex {m_type} [#{rk}] **{item_title}**{agent_str}."
-
-            lines = [
-                f"Found {len(matches)} Fix Match candidate(s) for Plex {m_type} [#{rk}] **{item_title}**{agent_str}:"
-            ]
-            for m in matches[:15]:
-                yr = f" ({m['year']})" if m.get("year") else ""
-                sc = f" • Score: {m['score']}%" if m.get("score") is not None else ""
-                summ = f" — {m['summary'][:120]}" if m.get("summary") else ""
-                lines.append(
-                    f"{m.get('index', 0)}. **{m.get('name')}**{yr}{sc} • GUID: `{m.get('guid')}`{summ}"
-                )
-            return "\n".join(lines)
-
-        elif action in ("match", "apply", "auto"):
+        if action in ("match", "apply", "auto"):
             res = await monitor.fix_metadata_match(
                 rating_key_or_query=query_or_id,
                 media_type=media_type,
@@ -468,7 +486,7 @@ async def handle_match_plex_media(bot, args: dict, user_id: str) -> str:
                 f"(GUID: `{res.get('matched_guid')}`)."
             )
 
-        elif action == "unmatch":
+        if action == "unmatch":
             res = await monitor.fix_metadata_match(
                 rating_key_or_query=query_or_id,
                 media_type=media_type,
