@@ -8,6 +8,7 @@ from discord.ext import commands
 
 from utils.db import (
     get_pb_client,
+    get_pb_field,
     get_discord_user_id,
     prepare_file_upload_payload,
     run_in_executor,
@@ -17,9 +18,6 @@ from utils.discord_helpers import UNLINKED_ACCOUNT_MESSAGE
 class ReadingList(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.pb_url = os.getenv("POCKETBASE_URL")
-        self.pb_user = os.getenv("POCKETBASE_USER")
-        self.pb_password = os.getenv("POCKETBASE_PASSWORD")
         self.google_books_api_key = os.getenv("GOOGLE_BOOKS_API_KEY")
 
     def get_pb_client(self):
@@ -245,30 +243,22 @@ class ReadingList(commands.Cog):
                 records = pb.collection("shisho_books").get_full_list(query_params={"filter": f"owner='{pb_user_id}'"})
                 result = []
                 for r in records:
-                    def _g(obj, attr, fallback=""):
-                        val = getattr(obj, attr, None)
-                        if val is None and isinstance(obj, dict):
-                            val = obj.get(attr)
-                        if val is None and hasattr(obj, "get"):
-                            val = obj.get(attr)
-                        return val if val is not None else fallback
-
                     result.append({
-                        "id": _g(r, "id"),
-                        "title": _g(r, "title"),
-                        "author": _g(r, "author"),
-                        "status": _g(r, "status"),
-                        "publishDate": _g(r, "publishDate", _g(r, "publish_date")),
-                        "isbn": _g(r, "isbn"),
-                        "startDate": _g(r, "startDate", _g(r, "start_date")),
-                        "endDate": _g(r, "endDate", _g(r, "end_date")),
-                        "completed": _g(r, "completed"),
-                        "cover": _g(r, "cover"),
-                        "description": _g(r, "description"),
-                        "imageUrl": _g(r, "imageUrl", _g(r, "image_url")),
-                        "currentPage": int(_g(r, "currentPage", _g(r, "current_page", 0)) or 0),
-                        "totalPages": int(_g(r, "totalPages", _g(r, "total_pages", 0)) or 0),
-                        "rating": int(_g(r, "rating", 0) or 0),
+                        "id": get_pb_field(r, "id"),
+                        "title": get_pb_field(r, "title"),
+                        "author": get_pb_field(r, "author"),
+                        "status": get_pb_field(r, "status"),
+                        "publishDate": get_pb_field(r, "publishDate", get_pb_field(r, "publish_date")),
+                        "isbn": get_pb_field(r, "isbn"),
+                        "startDate": get_pb_field(r, "startDate", get_pb_field(r, "start_date")),
+                        "endDate": get_pb_field(r, "endDate", get_pb_field(r, "end_date")),
+                        "completed": get_pb_field(r, "completed"),
+                        "cover": get_pb_field(r, "cover"),
+                        "description": get_pb_field(r, "description"),
+                        "imageUrl": get_pb_field(r, "imageUrl", get_pb_field(r, "image_url")),
+                        "currentPage": int(get_pb_field(r, "currentPage", get_pb_field(r, "current_page", 0)) or 0),
+                        "totalPages": int(get_pb_field(r, "totalPages", get_pb_field(r, "total_pages", 0)) or 0),
+                        "rating": int(get_pb_field(r, "rating", 0) or 0),
                     })
                 return result
             except Exception as e:
@@ -294,19 +284,11 @@ class ReadingList(commands.Cog):
             if not clean_target:
                 raise ValueError("Book query is required.")
 
-            def _g(obj, attr, fallback=""):
-                val = getattr(obj, attr, None)
-                if val is None and isinstance(obj, dict):
-                    val = obj.get(attr)
-                if val is None and hasattr(obj, "get"):
-                    val = obj.get(attr)
-                return val if val is not None else fallback
-
             # 1. Try exact ID lookup
             matched = None
             try:
                 rec = pb.collection("shisho_books").get_one(clean_target)
-                rec_owner = _g(rec, "owner")
+                rec_owner = get_pb_field(rec, "owner")
                 if rec_owner == pb_user_id:
                     matched = rec
             except Exception:
@@ -323,8 +305,8 @@ class ReadingList(commands.Cog):
 
                 # Prefer exact title or ISBN match
                 for r in records:
-                    r_title = _g(r, "title")
-                    r_isbn = _g(r, "isbn")
+                    r_title = get_pb_field(r, "title")
+                    r_isbn = get_pb_field(r, "isbn")
                     if r_title.lower() == clean_target.lower() or (clean_isbn and r_isbn == clean_isbn):
                         matched = r
                         break
@@ -390,13 +372,13 @@ class ReadingList(commands.Cog):
 
             # Auto-fill start/end dates and currentPage on status transitions
             new_status = payload.get("status")
-            if new_status == "reading" and "startDate" not in payload and not _g(matched, "startDate", _g(matched, "start_date")):
+            if new_status == "reading" and "startDate" not in payload and not get_pb_field(matched, "startDate", get_pb_field(matched, "start_date")):
                 payload["startDate"] = datetime.now().strftime("%Y-%m-%d")
             elif new_status == "read":
-                if "endDate" not in payload and not _g(matched, "endDate", _g(matched, "end_date")):
+                if "endDate" not in payload and not get_pb_field(matched, "endDate", get_pb_field(matched, "end_date")):
                     payload["endDate"] = datetime.now().strftime("%Y-%m-%d")
-                eff_total = payload.get("totalPages", int(_g(matched, "totalPages", _g(matched, "total_pages", 0)) or 0))
-                eff_curr = payload.get("currentPage", int(_g(matched, "currentPage", _g(matched, "current_page", 0)) or 0))
+                eff_total = payload.get("totalPages", int(get_pb_field(matched, "totalPages", get_pb_field(matched, "total_pages", 0)) or 0))
+                eff_curr = payload.get("currentPage", int(get_pb_field(matched, "currentPage", get_pb_field(matched, "current_page", 0)) or 0))
                 if eff_total > 0 and eff_curr == 0 and "currentPage" not in payload:
                     payload["currentPage"] = eff_total
 
@@ -412,7 +394,7 @@ class ReadingList(commands.Cog):
             if not payload and not files:
                 raise ValueError("No fields provided to update.")
 
-            matched_id = getattr(matched, "id", None) or (matched.get("id") if hasattr(matched, "get") else None)
+            matched_id = get_pb_field(matched, "id", None)
 
             if files:
                 final_entry = prepare_file_upload_payload(payload, files)
@@ -423,20 +405,20 @@ class ReadingList(commands.Cog):
             # Return updated dictionary
             return {
                 "id": matched_id,
-                "title": _g(updated_rec, "title", payload.get("title", _g(matched, "title"))),
-                "author": _g(updated_rec, "author", payload.get("author", _g(matched, "author"))),
-                "status": _g(updated_rec, "status", payload.get("status", _g(matched, "status"))),
-                "publishDate": _g(updated_rec, "publishDate", _g(updated_rec, "publish_date", payload.get("publishDate", _g(matched, "publishDate", _g(matched, "publish_date"))))),
-                "isbn": _g(updated_rec, "isbn", payload.get("isbn", _g(matched, "isbn"))),
-                "startDate": _g(updated_rec, "startDate", _g(updated_rec, "start_date", payload.get("startDate", _g(matched, "startDate", _g(matched, "start_date"))))),
-                "endDate": _g(updated_rec, "endDate", _g(updated_rec, "end_date", payload.get("endDate", _g(matched, "endDate", _g(matched, "end_date"))))),
-                "completed": _g(updated_rec, "completed", payload.get("completed", _g(matched, "completed"))),
-                "cover": _g(updated_rec, "cover", _g(matched, "cover")),
-                "description": _g(updated_rec, "description", payload.get("description", _g(matched, "description"))),
-                "imageUrl": _g(updated_rec, "imageUrl", _g(updated_rec, "image_url", payload.get("imageUrl", _g(matched, "imageUrl")))),
-                "currentPage": int(_g(updated_rec, "currentPage", _g(updated_rec, "current_page", payload.get("currentPage", _g(matched, "currentPage", 0)))) or 0),
-                "totalPages": int(_g(updated_rec, "totalPages", _g(updated_rec, "total_pages", payload.get("totalPages", _g(matched, "totalPages", 0)))) or 0),
-                "rating": int(_g(updated_rec, "rating", payload.get("rating", _g(matched, "rating", 0))) or 0),
+                "title": get_pb_field(updated_rec, "title", payload.get("title", get_pb_field(matched, "title"))),
+                "author": get_pb_field(updated_rec, "author", payload.get("author", get_pb_field(matched, "author"))),
+                "status": get_pb_field(updated_rec, "status", payload.get("status", get_pb_field(matched, "status"))),
+                "publishDate": get_pb_field(updated_rec, "publishDate", get_pb_field(updated_rec, "publish_date", payload.get("publishDate", get_pb_field(matched, "publishDate", get_pb_field(matched, "publish_date"))))),
+                "isbn": get_pb_field(updated_rec, "isbn", payload.get("isbn", get_pb_field(matched, "isbn"))),
+                "startDate": get_pb_field(updated_rec, "startDate", get_pb_field(updated_rec, "start_date", payload.get("startDate", get_pb_field(matched, "startDate", get_pb_field(matched, "start_date"))))),
+                "endDate": get_pb_field(updated_rec, "endDate", get_pb_field(updated_rec, "end_date", payload.get("endDate", get_pb_field(matched, "endDate", get_pb_field(matched, "end_date"))))),
+                "completed": get_pb_field(updated_rec, "completed", payload.get("completed", get_pb_field(matched, "completed"))),
+                "cover": get_pb_field(updated_rec, "cover", get_pb_field(matched, "cover")),
+                "description": get_pb_field(updated_rec, "description", payload.get("description", get_pb_field(matched, "description"))),
+                "imageUrl": get_pb_field(updated_rec, "imageUrl", get_pb_field(updated_rec, "image_url", payload.get("imageUrl", get_pb_field(matched, "imageUrl")))),
+                "currentPage": int(get_pb_field(updated_rec, "currentPage", get_pb_field(updated_rec, "current_page", payload.get("currentPage", get_pb_field(matched, "currentPage", 0)))) or 0),
+                "totalPages": int(get_pb_field(updated_rec, "totalPages", get_pb_field(updated_rec, "total_pages", payload.get("totalPages", get_pb_field(matched, "totalPages", 0)))) or 0),
+                "rating": int(get_pb_field(updated_rec, "rating", payload.get("rating", get_pb_field(matched, "rating", 0))) or 0),
             }
 
         return await run_in_executor(_update)
@@ -455,10 +437,10 @@ class ReadingList(commands.Cog):
             # 1. Try exact ID
             try:
                 record = pb.collection("shisho_books").get_one(clean_target)
-                record_owner = getattr(record, "owner", "") or (record.get("owner", "") if hasattr(record, "get") else "")
+                record_owner = get_pb_field(record, "owner", "")
                 if record_owner == pb_user_id:
-                    title = getattr(record, "title", "") or (record.get("title", "") if hasattr(record, "get") else "") or "Unknown Title"
-                    author = getattr(record, "author", "") or (record.get("author", "") if hasattr(record, "get") else "")
+                    title = get_pb_field(record, "title", "") or "Unknown Title"
+                    author = get_pb_field(record, "author", "")
                     pb.collection("shisho_books").delete(record.id)
                     author_str = f" by {author}" if author else ""
                     return f"Successfully removed **{title}**{author_str} from your reading list."
@@ -476,16 +458,16 @@ class ReadingList(commands.Cog):
             # Prefer exact title or ISBN match
             matched = None
             for r in records:
-                r_title = getattr(r, "title", "") or (r.get("title", "") if hasattr(r, "get") else "")
-                r_isbn = getattr(r, "isbn", "") or (r.get("isbn", "") if hasattr(r, "get") else "")
+                r_title = get_pb_field(r, "title", "")
+                r_isbn = get_pb_field(r, "isbn", "")
                 if r_title.lower() == clean_target.lower() or (clean_isbn and r_isbn == clean_isbn):
                     matched = r
                     break
             if not matched:
                 matched = records[0]
 
-            title = getattr(matched, "title", "") or (matched.get("title", "") if hasattr(matched, "get") else "") or "Unknown Title"
-            author = getattr(matched, "author", "") or (matched.get("author", "") if hasattr(matched, "get") else "")
+            title = get_pb_field(matched, "title", "") or "Unknown Title"
+            author = get_pb_field(matched, "author", "")
             pb.collection("shisho_books").delete(matched.id)
             author_str = f" by {author}" if author else ""
             return f"Successfully removed **{title}**{author_str} from your reading list."

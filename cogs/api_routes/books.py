@@ -8,8 +8,7 @@ from typing import Any, Callable
 import aiohttp.web
 import sentry_sdk
 
-from utils.db import _get_pb_field as get_pb_field
-from utils.db import get_pb_client, run_in_executor
+from utils.db import get_pb_client, get_pb_field, run_in_executor
 
 from .middleware import RateLimiter
 

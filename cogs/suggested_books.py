@@ -9,6 +9,7 @@ from discord.ext import commands
 from utils import google_books
 from utils.db import (
     get_pb_client,
+    get_pb_field,
     get_discord_user_id,
     prepare_file_upload_payload,
     run_in_executor,
@@ -88,9 +89,6 @@ class AddToReadingListView(discord.ui.View):
 class SuggestedBooks(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.pb_url = os.getenv("POCKETBASE_URL")
-        self.pb_user = os.getenv("POCKETBASE_USER")
-        self.pb_password = os.getenv("POCKETBASE_PASSWORD")
         self.google_books_api_key = os.getenv("GOOGLE_BOOKS_API_KEY")
 
     @app_commands.command(
@@ -369,8 +367,8 @@ class SuggestedBooks(commands.Cog):
             )
             final_entry = prepare_file_upload_payload(entry, files)
             rec = pb.collection("shisho_books_recommendations").create(final_entry)
-            if rec and hasattr(rec, "id"):
-                created_record_id = rec.id
+            if rec:
+                created_record_id = get_pb_field(rec, "id", "")
 
         await run_in_executor(add_to_pocketbase)
 
@@ -485,17 +483,17 @@ class SuggestedBooks(commands.Cog):
         response = f"**{header_labels.get(filter_type, 'Latest Book Recommendations')}:**\n\n"
 
         for idx, record in enumerate(result.items, 1):
-            title = getattr(record, "title", "") or (record.get("title", "") if hasattr(record, "get") else "")
-            isbn = getattr(record, "isbn", "") or (record.get("isbn", "") if hasattr(record, "get") else "")
-            author = getattr(record, "author", "") or (record.get("author", "") if hasattr(record, "get") else "")
-            publish_date = getattr(record, "publish_date", "") or (record.get("publish_date", "") if hasattr(record, "get") else "") or getattr(record, "publishDate", "") or (record.get("publishDate", "") if hasattr(record, "get") else "")
-            description = getattr(record, "description", "") or (record.get("description", "") if hasattr(record, "get") else "")
-            cover = getattr(record, "cover", "") or (record.get("cover", "") if hasattr(record, "get") else "")
-            sender_id = getattr(record, "sender_discord_id", "") or (record.get("sender_discord_id", "") if hasattr(record, "get") else "")
-            recipient_id = getattr(record, "recipient_discord_id", "") or (record.get("recipient_discord_id", "") if hasattr(record, "get") else "")
-            msg = getattr(record, "message", "") or (record.get("message", "") if hasattr(record, "get") else "")
-            date_sug = getattr(record, "date_suggested", "") or (record.get("date_suggested", "") if hasattr(record, "get") else "")
-            is_public = getattr(record, "is_public", True) if hasattr(record, "is_public") else (record.get("is_public", True) if hasattr(record, "get") else True)
+            title = get_pb_field(record, "title", "")
+            isbn = get_pb_field(record, "isbn", "")
+            author = get_pb_field(record, "author", "")
+            publish_date = get_pb_field(record, "publish_date", "") or get_pb_field(record, "publishDate", "")
+            description = get_pb_field(record, "description", "")
+            cover = get_pb_field(record, "cover", "")
+            sender_id = get_pb_field(record, "sender_discord_id", "")
+            recipient_id = get_pb_field(record, "recipient_discord_id", "")
+            msg = get_pb_field(record, "message", "")
+            date_sug = get_pb_field(record, "date_suggested", "")
+            is_public = get_pb_field(record, "is_public", True)
 
             display_title = title if title else (f"ISBN: {isbn}" if isbn else "Unknown Book")
             author_str = f" by {author}" if author else ""
@@ -545,9 +543,9 @@ class SuggestedBooks(commands.Cog):
         def can_delete_record(r):
             if is_owner:
                 return True
-            s_did = getattr(r, "sender_discord_id", "") or (r.get("sender_discord_id", "") if hasattr(r, "get") else "")
-            r_did = getattr(r, "recipient_discord_id", "") or (r.get("recipient_discord_id", "") if hasattr(r, "get") else "")
-            s_by = getattr(r, "suggestedBy", "") or (r.get("suggestedBy", "") if hasattr(r, "get") else "")
+            s_did = get_pb_field(r, "sender_discord_id", "")
+            r_did = get_pb_field(r, "recipient_discord_id", "")
+            s_by = get_pb_field(r, "suggestedBy", "")
             clean_uid = str(uid).strip()
             if clean_uid and (str(s_did) == clean_uid or str(r_did) == clean_uid):
                 return True
@@ -567,7 +565,7 @@ class SuggestedBooks(commands.Cog):
                     record = pb.collection("shisho_books_recommendations").get_one(clean_target)
                     if record:
                         if can_delete_record(record):
-                            title = getattr(record, "title", "") or getattr(record, "isbn", "") or "Unknown Book"
+                            title = get_pb_field(record, "title", "") or get_pb_field(record, "isbn", "") or "Unknown Book"
                             pb.collection("shisho_books_recommendations").delete(record.id)
                             return f"Successfully removed **{title}** from recommendations."
                         else:
@@ -593,15 +591,15 @@ class SuggestedBooks(commands.Cog):
                 # Prefer exact title or ISBN match
                 matched = None
                 for r in permitted_records:
-                    r_title = getattr(r, "title", "") or (r.get("title", "") if hasattr(r, "get") else "")
-                    r_isbn = getattr(r, "isbn", "") or (r.get("isbn", "") if hasattr(r, "get") else "")
+                    r_title = get_pb_field(r, "title", "")
+                    r_isbn = get_pb_field(r, "isbn", "")
                     if r_title.lower() == clean_target.lower() or (clean_isbn and r_isbn == clean_isbn):
                         matched = r
                         break
                 if not matched:
                     matched = permitted_records[0]
 
-                title = getattr(matched, "title", "") or getattr(matched, "isbn", "") or "Unknown Book"
+                title = get_pb_field(matched, "title", "") or get_pb_field(matched, "isbn", "") or "Unknown Book"
                 pb.collection("shisho_books_recommendations").delete(matched.id)
                 return f"Successfully removed **{title}** from recommendations."
 
@@ -632,16 +630,16 @@ class SuggestedBooks(commands.Cog):
             clean_cur = current.lower().strip()
             choices = []
             for r in records:
-                s_did = getattr(r, "sender_discord_id", "") or (r.get("sender_discord_id", "") if hasattr(r, "get") else "")
-                r_did = getattr(r, "recipient_discord_id", "") or (r.get("recipient_discord_id", "") if hasattr(r, "get") else "")
-                s_by = getattr(r, "suggestedBy", "") or (r.get("suggestedBy", "") if hasattr(r, "get") else "")
+                s_did = get_pb_field(r, "sender_discord_id", "")
+                r_did = get_pb_field(r, "recipient_discord_id", "")
+                s_by = get_pb_field(r, "suggestedBy", "")
 
                 if not is_owner and s_did != user_discord_id and r_did != user_discord_id and s_by != user_name:
                     continue
 
-                title = getattr(r, "title", "") or (r.get("title", "") if hasattr(r, "get") else "")
-                author = getattr(r, "author", "") or (r.get("author", "") if hasattr(r, "get") else "")
-                isbn = getattr(r, "isbn", "") or (r.get("isbn", "") if hasattr(r, "get") else "")
+                title = get_pb_field(r, "title", "")
+                author = get_pb_field(r, "author", "")
+                isbn = get_pb_field(r, "isbn", "")
                 display = f"{title} by {author}" if (title and author) else (title or f"ISBN: {isbn}")
 
                 if clean_cur and clean_cur not in display.lower() and clean_cur not in isbn.lower():

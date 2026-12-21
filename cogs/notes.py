@@ -1,4 +1,3 @@
-import os
 import asyncio
 import io
 
@@ -15,6 +14,7 @@ from google.genai import types
 
 from utils.db import (
     get_pb_client,
+    get_pb_field,
     get_pb_url,
     get_discord_user_id,
     get_user_book_titles_map,
@@ -101,11 +101,11 @@ def find_single_note_record(pb, pb_user_id: str, target: str, archived_filter: b
     # Try finding by exact ID first
     try:
         record = pb.collection("notes").get_one(clean_target)
-        record_owner = getattr(record, "owner", "") or (record.get("owner", "") if hasattr(record, "get") else "")
+        record_owner = get_pb_field(record, "owner", "")
         if record_owner == pb_user_id:
             if archived_filter is None:
                 return record
-            is_arch = bool(getattr(record, "archived", False) or (record.get("archived", False) if hasattr(record, "get") else False))
+            is_arch = bool(get_pb_field(record, "archived", False))
             if is_arch == archived_filter:
                 return record
     except Exception:
@@ -136,9 +136,9 @@ def find_single_note_record(pb, pb_user_id: str, target: str, archived_filter: b
 
     scored_records = []
     for r in records:
-        r_title = getattr(r, "title", "") or (r.get("title", "") if hasattr(r, "get") else "")
-        r_text = getattr(r, "text", "") or (r.get("text", "") if hasattr(r, "get") else "")
-        r_editor = getattr(r, "editor", "") or (r.get("editor", "") if hasattr(r, "get") else "")
+        r_title = get_pb_field(r, "title", "")
+        r_text = get_pb_field(r, "text", "")
+        r_editor = get_pb_field(r, "editor", "")
         score = score_note_match(clean_target, r_title, r_text, r_editor)
         if score > 0.0:
             scored_records.append((score, r))
@@ -153,9 +153,6 @@ def find_single_note_record(pb, pb_user_id: str, target: str, archived_filter: b
 class Notes(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.pb_url = os.getenv("POCKETBASE_URL")
-        self.pb_user = os.getenv("POCKETBASE_USER")
-        self.pb_password = os.getenv("POCKETBASE_PASSWORD")
 
     async def add_note(self, user_id: str, text: str = "", title: str = "", attachments: list = None, archived: bool = False, editor: str = "", book: str | None = None) -> str:
         try:
@@ -296,16 +293,16 @@ class Notes(commands.Cog):
                     pb_filter = " && ".join(base_filter_parts)
                     records = pb.collection("notes").get_full_list(query_params={"sort": "-id", "filter": pb_filter})
                 
-                base_url = get_pb_url(self.pb_url)
+                base_url = get_pb_url()
                 scored_results = []
                 for record in records:
-                    record_owner = getattr(record, "owner", "") or (record.get("owner", "") if hasattr(record, "get") else "")
+                    record_owner = get_pb_field(record, "owner", "")
                     if record_owner == pb_user_id:
-                        title = getattr(record, "title", "") or (record.get("title", "") if hasattr(record, "get") else "")
-                        text = getattr(record, "text", "") or (record.get("text", "") if hasattr(record, "get") else "")
-                        editor = getattr(record, "editor", "") or (record.get("editor", "") if hasattr(record, "get") else "")
-                        is_archived = bool(getattr(record, "archived", False) or (record.get("archived", False) if hasattr(record, "get") else False))
-                        book_id = getattr(record, "book", "") or (record.get("book", "") if hasattr(record, "get") else "") or ""
+                        title = get_pb_field(record, "title", "")
+                        text = get_pb_field(record, "text", "")
+                        editor = get_pb_field(record, "editor", "")
+                        is_archived = bool(get_pb_field(record, "archived", False))
+                        book_id = get_pb_field(record, "book", "") or ""
 
                         if archived is not None and is_archived != archived:
                             continue
@@ -316,13 +313,8 @@ class Notes(commands.Cog):
                             if score <= 0.0:
                                 continue
 
-                        created_val = getattr(record, "created", "")
-                        if not created_val and hasattr(record, "get"):
-                            created_val = record.get("created", "")
-                            
-                        updated_val = getattr(record, "updated", "")
-                        if not updated_val and hasattr(record, "get"):
-                            updated_val = record.get("updated", "")
+                        created_val = get_pb_field(record, "created", "")
+                        updated_val = get_pb_field(record, "updated", "")
                             
                         note = {
                             "id": record.id,
@@ -340,7 +332,7 @@ class Notes(commands.Cog):
                             "_score": score,
                         }
                         
-                        attachment = getattr(record, "attachment", "") or (record.get("attachment", "") if hasattr(record, "get") else "")
+                        attachment = get_pb_field(record, "attachment", "")
                         if attachment:
                             if isinstance(attachment, list):
                                 note["attachment_urls"] = [f"{base_url}/api/files/{record.collection_id}/{record.id}/{att}" for att in attachment]
@@ -389,7 +381,7 @@ class Notes(commands.Cog):
                 if not matched_record:
                     return f"No notes found matching '{clean_target}'."
 
-                title = getattr(matched_record, "title", "") or (matched_record.get("title", "") if hasattr(matched_record, "get") else "") or "Untitled Note"
+                title = get_pb_field(matched_record, "title", "") or "Untitled Note"
                 pb.collection("notes").update(matched_record.id, {"archived": True})
                 return f"Successfully archived note: **{title}**"
 
@@ -416,7 +408,7 @@ class Notes(commands.Cog):
                 if not matched_record:
                     return f"No notes found matching '{clean_target}'."
 
-                title = getattr(matched_record, "title", "") or (matched_record.get("title", "") if hasattr(matched_record, "get") else "") or "Untitled Note"
+                title = get_pb_field(matched_record, "title", "") or "Untitled Note"
                 pb.collection("notes").update(matched_record.id, {"archived": False})
                 return f"Successfully unarchived note: **{title}**"
 
@@ -477,7 +469,7 @@ class Notes(commands.Cog):
                 final_entry = prepare_file_upload_payload(update_data, files)
 
                 pb.collection("notes").update(matched_record.id, final_entry)
-                note_title = title or getattr(matched_record, "title", "") or (matched_record.get("title", "") if hasattr(matched_record, "get") else "") or "Untitled Note"
+                note_title = title or get_pb_field(matched_record, "title", "") or "Untitled Note"
                 return f"Successfully updated note: **{note_title}**"
 
             return await run_in_executor(_update_in_pb)
@@ -501,7 +493,7 @@ class Notes(commands.Cog):
 
                 deleted_count = 0
                 for r in records:
-                    record_owner = getattr(r, "owner", "") or (record.get("owner", "") if hasattr(record, "get") else "")
+                    record_owner = get_pb_field(r, "owner", "")
                     if record_owner == pb_user_id:
                         pb.collection("notes").delete(r.id)
                         deleted_count += 1
@@ -535,7 +527,7 @@ class Notes(commands.Cog):
                 if not matched_record:
                     return f"No notes found matching '{target}'."
 
-                title = getattr(matched_record, "title", "") or (matched_record.get("title", "") if hasattr(matched_record, "get") else "") or "Untitled Note"
+                title = get_pb_field(matched_record, "title", "") or "Untitled Note"
                 pb.collection("notes").delete(matched_record.id)
                 return f"Successfully deleted note: **{title}**"
 

@@ -10,6 +10,7 @@ from discord import app_commands
 from discord.ext import commands
 import sentry_sdk
 
+from cogs.reminders_lib.store import build_active_filter
 from utils.db import get_pb_client, get_discord_user_id, run_in_executor
 from utils.discord_helpers import is_user_authorized, UNLINKED_ACCOUNT_MESSAGE
 from utils import ical as ical_utils
@@ -269,7 +270,7 @@ class Calendar(commands.Cog):
                 filter_str = f"owner = '{pb_user_id}'"
                 sort_str = "-remind_at"
             else:  # active
-                filter_str = f"owner = '{pb_user_id}' && (is_sent = false || is_sent = null)"
+                filter_str = build_active_filter(pb_user_id)
                 sort_str = "remind_at"
 
             records = pb.collection("reminders").get_full_list(
@@ -455,7 +456,7 @@ class Calendar(commands.Cog):
                 if not pb_user_id:
                     return None
                 return pb.collection("reminders").get_full_list(
-                    query_params={"filter": f"owner = '{pb_user_id}' && (is_sent = false || is_sent = null)", "sort": "remind_at"}
+                    query_params={"filter": build_active_filter(pb_user_id), "sort": "remind_at"}
                 )
 
             records = await run_in_executor(_fetch_reminders)

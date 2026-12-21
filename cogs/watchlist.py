@@ -17,6 +17,7 @@ from utils import tmdb as tmdb_utils
 from utils.db import (
     get_discord_user_id,
     get_pb_client,
+    get_pb_field,
     prepare_file_upload_payload,
     run_in_executor,
 )
@@ -41,14 +42,33 @@ RATING_CHOICES = [
 EDIT_RATING_CHOICES = [app_commands.Choice(name="Clear Rating (0)", value=0.0)] + RATING_CHOICES
 
 
-def _g(obj: Any, attr: str, fallback: Any = "") -> Any:
-    """Safely read a field from either a PocketBase Record or dict."""
-    val = getattr(obj, attr, None)
-    if val is None and isinstance(obj, dict):
-        val = obj.get(attr)
-    if val is None and hasattr(obj, "get"):
-        val = obj.get(attr)
-    return val if val is not None else fallback
+def _find_media_record(pb: Any, pb_user_id: str, clean_target: str) -> Any | None:
+    """Resolve a user's `shisho_media` record by exact ID or fuzzy query."""
+    try:
+        rec = pb.collection("shisho_media").get_one(clean_target)
+        if get_pb_field(rec, "owner") == pb_user_id:
+            return rec
+    except Exception:
+        pass
+
+    safe_q = clean_target.replace("'", "\\'")
+    filter_str = (
+        f"owner = '{pb_user_id}' && "
+        f"(title ~ '{safe_q}' || creator ~ '{safe_q}' || tmdbId ~ '{safe_q}' || imdbId ~ '{safe_q}')"
+    )
+    records = pb.collection("shisho_media").get_full_list(
+        query_params={"filter": filter_str}
+    )
+    if not records:
+        return None
+
+    for r in records:
+        r_title = str(get_pb_field(r, "title")).strip().lower()
+        r_tmdb = str(get_pb_field(r, "tmdbId", get_pb_field(r, "tmdb_id"))).strip()
+        r_imdb = str(get_pb_field(r, "imdbId", get_pb_field(r, "imdb_id"))).strip()
+        if r_title == clean_target.lower() or clean_target in (r_tmdb, r_imdb):
+            return r
+    return records[0]
 
 
 def normalize_media_type(value: str | None) -> str:
@@ -61,27 +81,27 @@ def normalize_media_type(value: str | None) -> str:
 
 def _record_to_dict(r: Any) -> dict:
     return {
-        "id": str(_g(r, "id", "")),
-        "mediaType": normalize_media_type(_g(r, "mediaType", _g(r, "media_type", "movie"))),
-        "title": str(_g(r, "title", "Unknown Title")),
-        "creator": str(_g(r, "creator", "")),
-        "status": str(_g(r, "status", "planned")),
-        "releaseDate": str(_g(r, "releaseDate", _g(r, "release_date", ""))),
-        "tmdbId": str(_g(r, "tmdbId", _g(r, "tmdb_id", ""))),
-        "imdbId": str(_g(r, "imdbId", _g(r, "imdb_id", ""))),
-        "rating": tmdb_utils.normalize_rating(_g(r, "rating", 0.0)),
-        "startDate": str(_g(r, "startDate", _g(r, "start_date", ""))),
-        "endDate": str(_g(r, "endDate", _g(r, "end_date", ""))),
-        "runtime": int(_g(r, "runtime", 0) or 0),
-        "currentSeason": int(_g(r, "currentSeason", _g(r, "current_season", 0)) or 0),
-        "currentEpisode": int(_g(r, "currentEpisode", _g(r, "current_episode", 0)) or 0),
-        "totalSeasons": int(_g(r, "totalSeasons", _g(r, "total_seasons", 0)) or 0),
-        "totalEpisodes": int(_g(r, "totalEpisodes", _g(r, "total_episodes", 0)) or 0),
-        "rewatchCount": int(_g(r, "rewatchCount", _g(r, "rewatch_count", 0)) or 0),
-        "description": str(_g(r, "description", "")),
-        "review": str(_g(r, "review", "")),
-        "imageUrl": str(_g(r, "imageUrl", _g(r, "image_url", ""))),
-        "cover": str(_g(r, "cover", "")),
+        "id": str(get_pb_field(r, "id", "")),
+        "mediaType": normalize_media_type(get_pb_field(r, "mediaType", get_pb_field(r, "media_type", "movie"))),
+        "title": str(get_pb_field(r, "title", "Unknown Title")),
+        "creator": str(get_pb_field(r, "creator", "")),
+        "status": str(get_pb_field(r, "status", "planned")),
+        "releaseDate": str(get_pb_field(r, "releaseDate", get_pb_field(r, "release_date", ""))),
+        "tmdbId": str(get_pb_field(r, "tmdbId", get_pb_field(r, "tmdb_id", ""))),
+        "imdbId": str(get_pb_field(r, "imdbId", get_pb_field(r, "imdb_id", ""))),
+        "rating": tmdb_utils.normalize_rating(get_pb_field(r, "rating", 0.0)),
+        "startDate": str(get_pb_field(r, "startDate", get_pb_field(r, "start_date", ""))),
+        "endDate": str(get_pb_field(r, "endDate", get_pb_field(r, "end_date", ""))),
+        "runtime": int(get_pb_field(r, "runtime", 0) or 0),
+        "currentSeason": int(get_pb_field(r, "currentSeason", get_pb_field(r, "current_season", 0)) or 0),
+        "currentEpisode": int(get_pb_field(r, "currentEpisode", get_pb_field(r, "current_episode", 0)) or 0),
+        "totalSeasons": int(get_pb_field(r, "totalSeasons", get_pb_field(r, "total_seasons", 0)) or 0),
+        "totalEpisodes": int(get_pb_field(r, "totalEpisodes", get_pb_field(r, "total_episodes", 0)) or 0),
+        "rewatchCount": int(get_pb_field(r, "rewatchCount", get_pb_field(r, "rewatch_count", 0)) or 0),
+        "description": str(get_pb_field(r, "description", "")),
+        "review": str(get_pb_field(r, "review", "")),
+        "imageUrl": str(get_pb_field(r, "imageUrl", get_pb_field(r, "image_url", ""))),
+        "cover": str(get_pb_field(r, "cover", "")),
     }
 
 
@@ -224,9 +244,6 @@ class Watchlist(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        self.pb_url = os.getenv("POCKETBASE_URL")
-        self.pb_user = os.getenv("POCKETBASE_USER")
-        self.pb_password = os.getenv("POCKETBASE_PASSWORD")
         self.tmdb_api_key = os.getenv("TMDB_API_KEY")
 
     def get_pb_client(self):
@@ -354,35 +371,9 @@ class Watchlist(commands.Cog):
             if not clean_target:
                 raise ValueError("Media query or ID is required.")
 
-            matched = None
-            try:
-                rec = pb.collection("shisho_media").get_one(clean_target)
-                if _g(rec, "owner") == pb_user_id:
-                    matched = rec
-            except Exception:
-                matched = None
-
+            matched = _find_media_record(pb, pb_user_id, clean_target)
             if not matched:
-                safe_q = clean_target.replace("'", "\\'")
-                filter_str = (
-                    f"owner = '{pb_user_id}' && "
-                    f"(title ~ '{safe_q}' || creator ~ '{safe_q}' || tmdbId ~ '{safe_q}' || imdbId ~ '{safe_q}')"
-                )
-                records = pb.collection("shisho_media").get_full_list(
-                    query_params={"filter": filter_str}
-                )
-                if not records:
-                    raise ValueError(f"No movie or show found matching '{clean_target}' on your watchlist.")
-
-                for r in records:
-                    r_title = str(_g(r, "title")).strip().lower()
-                    r_tmdb = str(_g(r, "tmdbId", _g(r, "tmdb_id"))).strip()
-                    r_imdb = str(_g(r, "imdbId", _g(r, "imdb_id"))).strip()
-                    if r_title == clean_target.lower() or clean_target in (r_tmdb, r_imdb):
-                        matched = r
-                        break
-                if not matched:
-                    matched = records[0]
+                raise ValueError(f"No movie or show found matching '{clean_target}' on your watchlist.")
 
             payload: dict[str, Any] = {}
             if "title" in update_data and update_data["title"] is not None:
@@ -439,18 +430,18 @@ class Watchlist(commands.Cog):
             new_status = payload.get("status")
             eff_type = payload.get(
                 "mediaType",
-                normalize_media_type(_g(matched, "mediaType", _g(matched, "media_type", "movie"))),
+                normalize_media_type(get_pb_field(matched, "mediaType", get_pb_field(matched, "media_type", "movie"))),
             )
-            if new_status == "watching" and "startDate" not in payload and not _g(matched, "startDate", _g(matched, "start_date")):
+            if new_status == "watching" and "startDate" not in payload and not get_pb_field(matched, "startDate", get_pb_field(matched, "start_date")):
                 payload["startDate"] = datetime.now().strftime("%Y-%m-%d")
             elif new_status == "watched":
-                if "endDate" not in payload and not _g(matched, "endDate", _g(matched, "end_date")):
+                if "endDate" not in payload and not get_pb_field(matched, "endDate", get_pb_field(matched, "end_date")):
                     payload["endDate"] = datetime.now().strftime("%Y-%m-%d")
                 if eff_type == "tv":
-                    eff_ts = payload.get("totalSeasons", int(_g(matched, "totalSeasons", _g(matched, "total_seasons", 0)) or 0))
-                    eff_cs = payload.get("currentSeason", int(_g(matched, "currentSeason", _g(matched, "current_season", 0)) or 0))
-                    eff_te = payload.get("totalEpisodes", int(_g(matched, "totalEpisodes", _g(matched, "total_episodes", 0)) or 0))
-                    eff_ce = payload.get("currentEpisode", int(_g(matched, "currentEpisode", _g(matched, "current_episode", 0)) or 0))
+                    eff_ts = payload.get("totalSeasons", int(get_pb_field(matched, "totalSeasons", get_pb_field(matched, "total_seasons", 0)) or 0))
+                    eff_cs = payload.get("currentSeason", int(get_pb_field(matched, "currentSeason", get_pb_field(matched, "current_season", 0)) or 0))
+                    eff_te = payload.get("totalEpisodes", int(get_pb_field(matched, "totalEpisodes", get_pb_field(matched, "total_episodes", 0)) or 0))
+                    eff_ce = payload.get("currentEpisode", int(get_pb_field(matched, "currentEpisode", get_pb_field(matched, "current_episode", 0)) or 0))
                     if eff_ts > 0 and eff_cs == 0 and "currentSeason" not in payload:
                         payload["currentSeason"] = eff_ts
                     if eff_te > 0 and eff_ce == 0 and "currentEpisode" not in payload:
@@ -465,7 +456,7 @@ class Watchlist(commands.Cog):
             if not payload and not files:
                 raise ValueError("No fields provided to update.")
 
-            matched_id = str(_g(matched, "id"))
+            matched_id = str(get_pb_field(matched, "id"))
             if files:
                 final_entry = prepare_file_upload_payload(payload, files)
                 updated_rec = pb.collection("shisho_media").update(matched_id, final_entry)
@@ -489,36 +480,12 @@ class Watchlist(commands.Cog):
             if not clean_target:
                 return "Error: Please specify a title, ID, or TMDB ID to delete."
 
-            try:
-                rec = pb.collection("shisho_media").get_one(clean_target)
-                if _g(rec, "owner") == pb_user_id:
-                    title = str(_g(rec, "title") or "Unknown Title")
-                    pb.collection("shisho_media").delete(rec.id)
-                    return f"Successfully removed **{title}** from your watchlist."
-            except Exception:
-                pass
-
-            safe_q = clean_target.replace("'", "\\'")
-            filter_str = (
-                f"owner = '{pb_user_id}' && "
-                f"(title ~ '{safe_q}' || creator ~ '{safe_q}' || tmdbId ~ '{safe_q}' || imdbId ~ '{safe_q}')"
-            )
-            records = pb.collection("shisho_media").get_full_list(
-                query_params={"filter": filter_str}
-            )
-            if not records:
+            matched = _find_media_record(pb, pb_user_id, clean_target)
+            if not matched:
                 return f"No movie or show found matching '{clean_target}' on your watchlist."
 
-            matched = None
-            for r in records:
-                if str(_g(r, "title")).strip().lower() == clean_target.lower():
-                    matched = r
-                    break
-            if not matched:
-                matched = records[0]
-
-            title = str(_g(matched, "title") or "Unknown Title")
-            pb.collection("shisho_media").delete(matched.id)
+            title = str(get_pb_field(matched, "title") or "Unknown Title")
+            pb.collection("shisho_media").delete(str(get_pb_field(matched, "id")))
             return f"Successfully removed **{title}** from your watchlist."
 
         try:
