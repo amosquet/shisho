@@ -1,6 +1,9 @@
 import asyncio
 import os
 import random
+import shutil
+import traceback
+from pathlib import Path
 
 import discord
 import sentry_sdk
@@ -45,7 +48,6 @@ def ensure_data_dir() -> str:
         new_path = os.path.join(data_dir, filename)
         if os.path.exists(old_path) and not os.path.exists(new_path):
             try:
-                import shutil
                 shutil.move(old_path, new_path)
                 print(f"Migrated legacy file {old_path} -> {new_path}")
             except Exception as e:
@@ -83,7 +85,6 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         return
 
     # For all other errors, capture them in Sentry
-    import traceback
     traceback.print_exception(type(error), error, error.__traceback__)
     sentry_sdk.capture_exception(error)
 
@@ -122,12 +123,10 @@ class ShishoBot(commands.Bot):
             return
         if isinstance(error, commands.CommandNotFound):
             return
-        import traceback
         traceback.print_exception(type(error), error, error.__traceback__)
         sentry_sdk.capture_exception(error)
 
     async def on_error(self, event_method: str, *args, **kwargs):
-        import traceback
         traceback.print_exc()
         sentry_sdk.capture_exception()
 
@@ -169,14 +168,15 @@ class ShishoBot(commands.Bot):
         # Ensure data directory exists and legacy files are migrated
         ensure_data_dir()
 
-        # Load extensions (cogs)
-        for filename in os.listdir("./cogs"):
-            if filename.endswith(".py") and filename != "__init__.py":
+        # Load extensions (cogs) deterministically relative to main.py
+        cogs_dir = Path(__file__).resolve().parent / "cogs"
+        for entry in sorted(cogs_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_file() and entry.suffix == ".py" and entry.name != "__init__.py":
                 try:
-                    await self.load_extension(f"cogs.{filename[:-3]}")
-                    print(f"Loaded extension: {filename}")
+                    await self.load_extension(f"cogs.{entry.stem}")
+                    print(f"Loaded extension: {entry.name}")
                 except Exception as e:
-                    print(f"Failed to load extension {filename}: {e}")
+                    print(f"Failed to load extension {entry.name}: {e}")
                     sentry_sdk.capture_exception(e)
                     
         # Sync the app commands
@@ -213,7 +213,6 @@ class ShishoBot(commands.Bot):
 
 
 async def main():
-    ensure_data_dir()
     if not TOKEN:
         print("Error: DISCORD_TOKEN not found in environment variables.")
         print("Please copy .env.example to .env and fill in your tokens.")

@@ -5,7 +5,6 @@ threaded follow-ups, and 1-click Planned watchlist adding.
 """
 
 import asyncio
-import json
 import os
 import re
 from typing import Any
@@ -18,7 +17,18 @@ from google.genai import types
 
 from cogs.watchlist import normalize_media_type
 from utils import tmdb as tmdb_utils
-from utils.discord_helpers import format_for_discord, is_user_authorized, split_message
+from utils.concierge import (
+    MISSING_KEY_PREFIX_MESSAGE,
+    BaseConciergeCog,
+    build_thread_contents,
+    extract_trailing_json_list,
+    generate_thread_name,
+    is_concierge_thread,
+    is_title_on_list,
+    normalize_title,
+    send_response_chunks,
+)
+from utils.discord_helpers import format_for_discord
 from utils.llm import (
     format_gemini_error,
     generate_content_with_retry,
@@ -44,6 +54,22 @@ CRITICAL RULES:
 Set `"media_type"` to `"movie"` or `"tv"`, and `"year"` to a 4-digit string (or `""` if unknown).
 If you are NOT recommending specific titles (e.g., just answering a general question), omit the JSON block entirely.
 """
+
+_MOVIE_STARTER_RE = re.compile(
+    r"\*\*(?:Movie Recommendations?):\*\*\s*(.+)", re.DOTALL | re.IGNORECASE
+)
+_MOVIE_PREFIX_RE = re.compile(
+    r"^!(?:movierecommend|movierec|movie)\b\s*", re.IGNORECASE
+)
+_MOVIE_THREAD_PREFIXES = ("Movie Concierge: ",)
+_MOVIE_STARTER_CMD_PREFIXES = ("!movie", "!movierecommend", "!movierec")
+_MOVIE_STARTER_MARKERS = (
+    "**Movie Recommendations:**",
+    "**Movie Recommendations**",
+)
+_MOVIE_DEFAULT_PROMPT = (
+    "Please recommend some good movies or TV shows based on my watchlist."
+)
 
 
 class MovieSelect(discord.ui.Select):
@@ -221,42 +247,26 @@ class MovieConciergeView(discord.ui.View):
         self.add_item(MovieSelect(candidates))
 
 
-class MovieConcierge(commands.Cog):
+class MovieConcierge(BaseConciergeCog):
     """AI Movie & TV Concierge for watchlist-aware recommendations with threaded follow-ups."""
 
+    COG_NAME = "MovieConcierge"
+
     def __init__(self, bot):
-        self.bot = bot
-        self.api_key = os.getenv("GEMINI_API_KEY")
-        self.client = get_gemini_client(self.api_key)
-        self.active_threads: set[int] = set()
-        self._thread_locks: dict[int, asyncio.Lock] = {}
-
-    def _get_thread_lock(self, thread_id: int) -> asyncio.Lock:
-        if thread_id not in self._thread_locks:
-            self._thread_locks[thread_id] = asyncio.Lock()
-        return self._thread_locks[thread_id]
-
-    def is_user_authorized(self, user_id: int) -> bool:
-        return is_user_authorized(user_id, "MovieConcierge")
+        api_key = os.getenv("GEMINI_API_KEY")
+        super().__init__(bot, api_key=api_key, client=get_gemini_client(api_key))
 
     def _generate_thread_name(self, prompt: str, media_type: str = "movie") -> str:
-        clean = " ".join((prompt or "").split())
-        prefix = "Movie Concierge: "
-        max_len = 100 - len(prefix)
-        if clean:
-            if len(clean) > max_len:
-                title = prefix + clean[: max_len - 3] + "..."
-            else:
-                title = prefix + clean
+        scope = (media_type or "movie").strip().lower()
+        if scope in ("tv", "show", "series"):
+            fallback = "Movie Concierge: TV Recommendations"
+        elif scope == "both":
+            fallback = "Movie Concierge: Watch Recommendations"
         else:
-            scope = (media_type or "movie").strip().lower()
-            if scope in ("tv", "show", "series"):
-                title = "Movie Concierge: TV Recommendations"
-            elif scope == "both":
-                title = "Movie Concierge: Watch Recommendations"
-            else:
-                title = "Movie Concierge: Movie Recommendations"
-        return title
+            fallback = "Movie Concierge: Movie Recommendations"
+        return generate_thread_name(
+            prompt, prefix="Movie Concierge: ", fallback=fallback
+        )
 
     @staticmethod
     def _infer_thread_media_type(thread: discord.Thread) -> str:
@@ -269,137 +279,76 @@ class MovieConcierge(commands.Cog):
 
     @staticmethod
     def _normalize_title(title: str) -> str:
-        t = (title or "").lower().strip()
-        t = re.sub(r"\s*\((?:19|20)\d{2}\)\s*$", "", t).strip()
-        t = re.sub(r"^(?:the|a|an)\s+", "", t)
-        t = re.sub(r"[^\w\s]", "", t)
-        return " ".join(t.split())
+        return normalize_title(title, strip_year=True)
 
     def extract_media_recommendations(
         self, text: str
     ) -> tuple[str, list[dict[str, Any]]]:
         """Extract the trailing JSON block of movie/TV recommendations if present."""
+        clean_text, parsed = extract_trailing_json_list(text)
+        if not parsed:
+            return clean_text, []
+
         candidates: list[dict[str, Any]] = []
-        clean_text = text or ""
+        seen: set[tuple[str, str]] = set()
+        for item in parsed:
+            raw_title = ""
+            year = ""
+            raw_type: str | None = "movie"
 
-        matches = list(
-            re.finditer(
-                r"```json\s*(\[.*?\])\s*```", clean_text, re.DOTALL | re.IGNORECASE
+            if isinstance(item, dict):
+                raw_title = str(item.get("title") or "").strip()
+                raw_year = str(item.get("year") or "").strip()
+                ym = re.search(r"([0-9]{4})", raw_year)
+                year = ym.group(1) if ym else ""
+                raw_type = (
+                    item.get("media_type") or item.get("mediaType") or "movie"
+                )
+            elif isinstance(item, str):
+                s = item.strip()
+                ym = re.match(r"^(.*?)\s*\(((?:19|20)\d{2})\)\s*$", s)
+                if ym:
+                    raw_title = ym.group(1).strip()
+                    year = ym.group(2)
+                else:
+                    raw_title = s
+                raw_type = "movie"
+            else:
+                continue
+
+            if not raw_title:
+                continue
+
+            media_type = normalize_media_type(raw_type)
+            norm_title = self._normalize_title(raw_title)
+            if not norm_title:
+                continue
+
+            dedupe_key = (norm_title, media_type)
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+
+            candidates.append(
+                {
+                    "title": raw_title,
+                    "year": year,
+                    "media_type": media_type,
+                }
             )
-        )
-        if matches:
-            match = matches[-1]
-            json_str = match.group(1)
-            try:
-                parsed = json.loads(json_str)
-                if isinstance(parsed, list):
-                    seen: set[tuple[str, str]] = set()
-                    for item in parsed:
-                        raw_title = ""
-                        year = ""
-                        raw_type: str | None = "movie"
-
-                        if isinstance(item, dict):
-                            raw_title = str(item.get("title") or "").strip()
-                            raw_year = str(item.get("year") or "").strip()
-                            ym = re.search(r"([0-9]{4})", raw_year)
-                            year = ym.group(1) if ym else ""
-                            raw_type = (
-                                item.get("media_type")
-                                or item.get("mediaType")
-                                or "movie"
-                            )
-                        elif isinstance(item, str):
-                            s = item.strip()
-                            ym = re.match(
-                                r"^(.*?)\s*\(((?:19|20)\d{2})\)\s*$", s
-                            )
-                            if ym:
-                                raw_title = ym.group(1).strip()
-                                year = ym.group(2)
-                            else:
-                                raw_title = s
-                            raw_type = "movie"
-                        else:
-                            continue
-
-                        if not raw_title:
-                            continue
-
-                        media_type = normalize_media_type(raw_type)
-                        norm_title = self._normalize_title(raw_title)
-                        if not norm_title:
-                            continue
-
-                        dedupe_key = (norm_title, media_type)
-                        if dedupe_key in seen:
-                            continue
-                        seen.add(dedupe_key)
-
-                        candidates.append(
-                            {
-                                "title": raw_title,
-                                "year": year,
-                                "media_type": media_type,
-                            }
-                        )
-
-                clean_text = clean_text[: match.start()].strip()
-            except json.JSONDecodeError:
-                pass
 
         return clean_text, candidates
 
     def _is_media_on_list(
         self, candidate: dict[str, Any], user_media: list[dict]
     ) -> bool:
-        cand_title = str(candidate.get("title") or "")
-        norm_cand = self._normalize_title(cand_title)
-        if not norm_cand:
-            return False
-
-        cand_main = re.split(r"[:\-–—]", cand_title)[0]
-        norm_cand_main = self._normalize_title(cand_main)
-        cand_type_raw = str(candidate.get("media_type") or "").strip().lower()
-        cand_type = normalize_media_type(cand_type_raw) if cand_type_raw else ""
-
-        for entry in user_media:
-            if not isinstance(entry, dict):
-                continue
-
-            entry_type_raw = str(
-                entry.get("mediaType") or entry.get("media_type") or ""
-            ).strip().lower()
-            if cand_type and entry_type_raw:
-                entry_type = normalize_media_type(entry_type_raw)
-                if cand_type != entry_type:
-                    continue
-
-            existing_title = str(entry.get("title") or "")
-            norm_existing = self._normalize_title(existing_title)
-            if not norm_existing:
-                continue
-
-            if norm_cand == norm_existing:
-                return True
-
-            existing_main = re.split(r"[:\-–—]", existing_title)[0]
-            norm_existing_main = self._normalize_title(existing_main)
-
-            if (
-                norm_cand_main
-                and norm_existing_main
-                and norm_cand_main == norm_existing_main
-            ):
-                return True
-
-            if norm_cand_main and norm_cand_main == norm_existing:
-                return True
-
-            if norm_existing_main and norm_existing_main == norm_cand:
-                return True
-
-        return False
+        return is_title_on_list(
+            str(candidate.get("title") or ""),
+            user_media,
+            strip_year=True,
+            candidate_type=str(candidate.get("media_type") or "").strip().lower(),
+            normalize_type_fn=normalize_media_type,
+        )
 
     def _filter_out_existing_media(
         self, candidates: list[dict[str, Any]], user_media: list[dict]
@@ -620,159 +569,36 @@ class MovieConcierge(commands.Cog):
             candidates = await self._annotate_plex_availability(candidates)
         return clean_text, candidates
 
-    def _consolidate_turns(
-        self, raw_turns: list[dict[str, str]]
-    ) -> list[types.Content]:
-        if not raw_turns:
-            return []
-
-        filtered = [t for t in raw_turns if t.get("text", "").strip()]
-        if not filtered:
-            return []
-
-        merged: list[dict[str, str]] = []
-        for turn in filtered:
-            if merged and merged[-1]["role"] == turn["role"]:
-                merged[-1]["text"] += "\n" + turn["text"]
-            else:
-                merged.append({"role": turn["role"], "text": turn["text"]})
-
-        while merged and merged[0]["role"] != "user":
-            merged.pop(0)
-
-        while merged and merged[-1]["role"] != "user":
-            merged.pop()
-
-        if not merged:
-            return []
-
-        return [
-            types.Content(
-                role=t["role"], parts=[types.Part.from_text(text=t["text"])]
-            )
-            for t in merged
-        ]
-
     @staticmethod
     def _strip_movie_prefix(text: str) -> str:
-        return re.sub(
-            r"^!(?:movierecommend|movierec|movie)\b\s*",
-            "",
-            text,
-            flags=re.IGNORECASE,
-        ).strip()
+        return _MOVIE_PREFIX_RE.sub("", text).strip()
 
     async def _build_thread_contents(
         self, thread: discord.Thread, additional_prompt: str | None = None
     ) -> list[types.Content]:
-        raw_turns: list[dict[str, str]] = []
-
-        starter_msg = thread.starter_message
-        if (
-            not starter_msg
-            and thread.parent
-            and hasattr(thread.parent, "fetch_message")
-        ):
-            try:
-                starter_msg = await thread.parent.fetch_message(thread.id)
-            except Exception:
-                starter_msg = None
-
-        if starter_msg:
-            content = starter_msg.clean_content.strip()
-            if content:
-                if self.bot.user and starter_msg.author.id == self.bot.user.id:
-                    match = re.search(
-                        r"\*\*(?:Movie Recommendations?):\*\*\s*(.+)",
-                        content,
-                        re.DOTALL | re.IGNORECASE,
-                    )
-                    if match:
-                        raw_turns.append(
-                            {"role": "user", "text": match.group(1).strip()}
-                        )
-                    elif "Movie Recommendations" in content:
-                        raw_turns.append(
-                            {
-                                "role": "user",
-                                "text": "Please recommend some good movies or TV shows based on my watchlist.",
-                            }
-                        )
-                    else:
-                        clean_text, _ = self.extract_media_recommendations(content)
-                        raw_turns.append({"role": "model", "text": clean_text})
-                else:
-                    clean = self._strip_movie_prefix(content)
-                    if clean:
-                        raw_turns.append({"role": "user", "text": clean})
-
-        try:
-            recent_msgs = [m async for m in thread.history(limit=30)]
-            recent_msgs.reverse()
-            for msg in recent_msgs:
-                content = msg.clean_content.strip()
-                if not content:
-                    continue
-
-                if msg.author.bot:
-                    if self.bot.user and msg.author.id == self.bot.user.id:
-                        if (
-                            content.startswith("Gemini API key is not configured")
-                            or content.startswith("API Error:")
-                            or content.startswith("An unexpected error occurred")
-                            or content.startswith(
-                                "Gemini is currently experiencing high demand"
-                            )
-                        ):
-                            continue
-                        clean_text, _ = self.extract_media_recommendations(content)
-                        raw_turns.append({"role": "model", "text": clean_text})
-                    else:
-                        continue
-                else:
-                    clean = self._strip_movie_prefix(content)
-                    if clean:
-                        raw_turns.append({"role": "user", "text": clean})
-        except Exception as e:
-            print(f"Error reading thread history: {e}")
-
-        if additional_prompt:
-            clean_add = additional_prompt.strip()
-            if clean_add:
-                raw_turns.append({"role": "user", "text": clean_add})
-
-        return self._consolidate_turns(raw_turns)
+        return await build_thread_contents(
+            thread=thread,
+            bot_user=self.bot.user,
+            starter_re=_MOVIE_STARTER_RE,
+            starter_label="Movie Recommendations",
+            default_prompt=_MOVIE_DEFAULT_PROMPT,
+            strip_prefix_fn=self._strip_movie_prefix,
+            extract_fn=self.extract_media_recommendations,
+            additional_prompt=additional_prompt,
+        )
 
     async def _is_concierge_thread(self, thread: discord.Thread) -> bool:
-        if thread.id in self.active_threads:
-            return True
+        return await is_concierge_thread(
+            thread=thread,
+            name_prefixes=_MOVIE_THREAD_PREFIXES,
+            starter_cmd_prefixes=_MOVIE_STARTER_CMD_PREFIXES,
+            starter_markers=_MOVIE_STARTER_MARKERS,
+            active_threads=self.active_threads,
+        )
 
-        if thread.name.startswith("Movie Concierge: "):
-            self.active_threads.add(thread.id)
-            return True
-
-        starter_msg = thread.starter_message
-        if (
-            not starter_msg
-            and thread.parent
-            and hasattr(thread.parent, "fetch_message")
-        ):
-            try:
-                starter_msg = await thread.parent.fetch_message(thread.id)
-            except Exception:
-                starter_msg = None
-
-        if starter_msg:
-            sc = starter_msg.clean_content
-            if (
-                sc.lower().startswith(("!movie", "!movierecommend", "!movierec"))
-                or "**Movie Recommendations:**" in sc
-                or "**Movie Recommendations**" in sc
-            ):
-                self.active_threads.add(thread.id)
-                return True
-
-        return False
+    @staticmethod
+    def _make_view(candidates: list[dict[str, Any]]) -> discord.ui.View | None:
+        return MovieConciergeView(candidates) if candidates else None
 
     async def _send_response_chunks(
         self,
@@ -780,22 +606,13 @@ class MovieConcierge(commands.Cog):
         clean_text: str,
         candidates: list[dict[str, Any]],
     ) -> None:
-        view = MovieConciergeView(candidates) if candidates else None
-        chunks = split_message(clean_text)
-        for i, chunk in enumerate(chunks):
-            if i == len(chunks) - 1 and view:
-                await sender(chunk, view=view)
-            else:
-                await sender(chunk)
+        await send_response_chunks(sender, clean_text, self._make_view(candidates))
 
     async def process_query(
         self, query: str, user_id: str, media_type: str = "movie"
     ) -> tuple[str, list[dict[str, Any]]]:
         if not self.client:
-            return (
-                "Gemini API key is not configured. Please set GEMINI_API_KEY in the environment.",
-                [],
-            )
+            return MISSING_KEY_PREFIX_MESSAGE, []
 
         user_media = await self._fetch_user_watchlist(user_id)
         actual_query = query.strip() if query else ""
@@ -820,102 +637,25 @@ class MovieConcierge(commands.Cog):
         help="Ask the AI Movie Concierge for movie & TV recommendations.",
     )
     async def movie_prefix(self, ctx: commands.Context, *, query: str = ""):
-        if not self.is_user_authorized(ctx.author.id):
-            return
-
-        if not self.client:
-            await ctx.send(
-                "Gemini API key is not configured. Please set GEMINI_API_KEY in the environment."
-            )
-            return
-
-        user_id_str = str(ctx.author.id)
-        user_media = await self._fetch_user_watchlist(user_id_str)
-        query_str = query.strip() if query else ""
-
-        # Case 1: Inside an existing thread
-        if isinstance(ctx.channel, discord.Thread):
-            lock = self._get_thread_lock(ctx.channel.id)
-            async with lock:
-                self.active_threads.add(ctx.channel.id)
-                async with ctx.typing():
-                    try:
-                        media_type = self._infer_thread_media_type(ctx.channel)
-                        contents = await self._build_thread_contents(
-                            ctx.channel, additional_prompt=query_str or None
-                        )
-                        if not contents:
-                            contents = query_str or await self.build_personalized_query(
-                                user_id_str,
-                                user_media=user_media,
-                                media_type=media_type,
-                            )
-                        clean_text, candidates = await self._generate_ai_response(
-                            contents,
-                            user_id=user_id_str,
-                            user_media=user_media,
-                            media_type=media_type,
-                        )
-                        if not clean_text:
-                            await ctx.send(
-                                "Received empty response from the Concierge."
-                            )
-                            return
-                        await self._send_response_chunks(
-                            ctx.send, clean_text, candidates
-                        )
-                    except Exception as e:
-                        await ctx.send(format_gemini_error(e, include_details=False))
-            return
-
-        # Case 2: Direct Message (Threads not supported in DMs)
-        if isinstance(ctx.channel, discord.DMChannel):
-            async with ctx.typing():
-                try:
-                    contents = query_str or await self.build_personalized_query(
-                        user_id_str, user_media=user_media
-                    )
-                    clean_text, candidates = await self._generate_ai_response(
-                        contents, user_id=user_id_str, user_media=user_media
-                    )
-                    if not clean_text:
-                        await ctx.send("Received empty response from the Concierge.")
-                        return
-                    await self._send_response_chunks(ctx.send, clean_text, candidates)
-                except Exception as e:
-                    await ctx.send(format_gemini_error(e, include_details=False))
-            return
-
-        # Case 3: Guild Text Channel (Create a thread)
-        async with ctx.typing():
-            try:
-                contents = query_str or await self.build_personalized_query(
-                    user_id_str, user_media=user_media
-                )
-                clean_text, candidates = await self._generate_ai_response(
-                    contents, user_id=user_id_str, user_media=user_media
-                )
-                if not clean_text:
-                    await ctx.send("Received empty response from the Concierge.")
-                    return
-            except Exception as e:
-                await ctx.send(format_gemini_error(e, include_details=False))
-                return
-
-            thread = None
-            if hasattr(ctx.message, "create_thread"):
-                try:
-                    thread_name = self._generate_thread_name(query_str)
-                    thread = await ctx.message.create_thread(
-                        name=thread_name, auto_archive_duration=1440
-                    )
-                    self.active_threads.add(thread.id)
-                except Exception as e:
-                    print(f"Failed to create thread for movie prefix command: {e}")
-                    thread = None
-
-            target = thread or ctx
-            await self._send_response_chunks(target.send, clean_text, candidates)
+        await self._run_prefix_flow(
+            ctx,
+            query,
+            fetch_items_fn=self._fetch_user_watchlist,
+            build_query_fn=lambda uid, items, media_type="movie": self.build_personalized_query(
+                uid, user_media=items, media_type=media_type
+            ),
+            build_thread_contents_fn=self._build_thread_contents,
+            generate_fn=lambda contents, uid, items, media_type="movie": self._generate_ai_response(
+                contents, user_id=uid, user_media=items, media_type=media_type
+            ),
+            make_view_fn=self._make_view,
+            thread_name_fn=self._generate_thread_name,
+            format_error_fn=lambda e: format_gemini_error(e, include_details=False),
+            log_label="movie",
+            extra_kwargs_fn=lambda ch: {
+                "media_type": self._infer_thread_media_type(ch)
+            },
+        )
 
     @app_commands.command(
         name="movie",
@@ -946,176 +686,48 @@ class MovieConcierge(commands.Cog):
         query: str | None,
         media_type: str = "movie",
     ):
-        if not self.client:
-            await interaction.response.send_message(
-                "Gemini API key is not configured.", ephemeral=True
-            )
-            return
-
-        user_id_str = str(interaction.user.id)
-        user_media = await self._fetch_user_watchlist(user_id_str)
-        query_str = query.strip() if query else ""
-
-        await interaction.response.defer()
-
-        # Case 1: Inside an existing thread
-        if isinstance(interaction.channel, discord.Thread):
-            lock = self._get_thread_lock(interaction.channel.id)
-            async with lock:
-                self.active_threads.add(interaction.channel.id)
-                try:
-                    contents = await self._build_thread_contents(
-                        interaction.channel, additional_prompt=query_str or None
-                    )
-                    if not contents:
-                        contents = query_str or await self.build_personalized_query(
-                            user_id_str, user_media=user_media, media_type=media_type
-                        )
-                    clean_text, candidates = await self._generate_ai_response(
-                        contents,
-                        user_id=user_id_str,
-                        user_media=user_media,
-                        media_type=media_type,
-                    )
-                    if not clean_text:
-                        await interaction.followup.send(
-                            "Received empty response from the Concierge."
-                        )
-                        return
-                    await self._send_response_chunks(
-                        interaction.followup.send, clean_text, candidates
-                    )
-                except Exception as e:
-                    await interaction.followup.send(
-                        format_gemini_error(e, include_details=True)
-                    )
-            return
-
-        # Case 2: DM Channel (no threads)
-        if isinstance(interaction.channel, discord.DMChannel):
-            try:
-                contents = query_str or await self.build_personalized_query(
-                    user_id_str, user_media=user_media, media_type=media_type
-                )
-                clean_text, candidates = await self._generate_ai_response(
-                    contents,
-                    user_id=user_id_str,
-                    user_media=user_media,
-                    media_type=media_type,
-                )
-                if not clean_text:
-                    await interaction.followup.send(
-                        "Received empty response from the Concierge."
-                    )
-                    return
-                await self._send_response_chunks(
-                    interaction.followup.send, clean_text, candidates
-                )
-            except Exception as e:
-                await interaction.followup.send(
-                    format_gemini_error(e, include_details=True)
-                )
-            return
-
-        # Case 3: Guild Text Channel (Create a thread)
-        try:
-            contents = query_str or await self.build_personalized_query(
-                user_id_str, user_media=user_media, media_type=media_type
-            )
-            clean_text, candidates = await self._generate_ai_response(
-                contents,
-                user_id=user_id_str,
-                user_media=user_media,
-                media_type=media_type,
-            )
-            if not clean_text:
-                await interaction.followup.send(
-                    "Received empty response from the Concierge."
-                )
-                return
-        except Exception as e:
-            await interaction.followup.send(
-                format_gemini_error(e, include_details=True)
-            )
-            return
-
-        thread = None
-        try:
-            badge = "📺" if media_type == "tv" else "🎬"
-            starter_content = (
-                f"{badge} **Movie Recommendations:** {query_str}"
-                if query_str
+        badge = "📺" if media_type == "tv" else "🎬"
+        await self._run_slash_flow(
+            interaction,
+            query,
+            fetch_items_fn=self._fetch_user_watchlist,
+            build_query_fn=lambda uid, items, media_type="movie": self.build_personalized_query(
+                uid, user_media=items, media_type=media_type
+            ),
+            build_thread_contents_fn=self._build_thread_contents,
+            generate_fn=lambda contents, uid, items, media_type="movie": self._generate_ai_response(
+                contents, user_id=uid, user_media=items, media_type=media_type
+            ),
+            make_view_fn=self._make_view,
+            thread_name_fn=lambda q: self._generate_thread_name(
+                q, media_type=media_type
+            ),
+            starter_content_fn=lambda q: (
+                f"{badge} **Movie Recommendations:** {q}"
+                if q
                 else f"{badge} **Movie Recommendations**"
-            )
-            msg = await interaction.followup.send(starter_content, wait=True)
-            if msg and hasattr(msg, "create_thread"):
-                thread_name = self._generate_thread_name(
-                    query_str, media_type=media_type
-                )
-                thread = await msg.create_thread(
-                    name=thread_name, auto_archive_duration=1440
-                )
-                self.active_threads.add(thread.id)
-        except Exception as e:
-            print(f"Failed to create thread for slash movie command: {e}")
-            thread = None
-
-        sender = thread.send if thread else interaction.followup.send
-        await self._send_response_chunks(sender, clean_text, candidates)
+            ),
+            format_error_fn=lambda e: format_gemini_error(e, include_details=True),
+            log_label="movie",
+            extra_kwargs={"media_type": media_type},
+        )
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if message.author.bot:
-            return
-
-        if not isinstance(message.channel, discord.Thread):
-            return
-
-        if message.content.startswith("!"):
-            return
-
-        if not await self._is_concierge_thread(message.channel):
-            return
-
-        if not self.is_user_authorized(message.author.id):
-            return
-
-        if not self.client:
-            return
-
-        content = message.clean_content.strip()
-        if not content:
-            return
-
-        user_id_str = str(message.author.id)
-        user_media = await self._fetch_user_watchlist(user_id_str)
-
-        lock = self._get_thread_lock(message.channel.id)
-        async with lock:
-            async with message.channel.typing():
-                try:
-                    media_type = self._infer_thread_media_type(message.channel)
-                    contents = await self._build_thread_contents(message.channel)
-                    if not contents:
-                        return
-                    clean_text, candidates = await self._generate_ai_response(
-                        contents,
-                        user_id=user_id_str,
-                        user_media=user_media,
-                        media_type=media_type,
-                    )
-                    if not clean_text:
-                        await message.channel.send(
-                            "Received empty response from the Concierge."
-                        )
-                        return
-                    await self._send_response_chunks(
-                        message.channel.send, clean_text, candidates
-                    )
-                except Exception as e:
-                    await message.channel.send(
-                        format_gemini_error(e, include_details=False)
-                    )
+        await self._run_thread_message_flow(
+            message,
+            is_concierge_thread_fn=self._is_concierge_thread,
+            fetch_items_fn=self._fetch_user_watchlist,
+            build_thread_contents_fn=self._build_thread_contents,
+            generate_fn=lambda contents, uid, items, media_type="movie": self._generate_ai_response(
+                contents, user_id=uid, user_media=items, media_type=media_type
+            ),
+            make_view_fn=self._make_view,
+            format_error_fn=lambda e: format_gemini_error(e, include_details=False),
+            extra_kwargs_fn=lambda ch: {
+                "media_type": self._infer_thread_media_type(ch)
+            },
+        )
 
 
 async def setup(bot):
