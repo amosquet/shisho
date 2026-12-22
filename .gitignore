@@ -24,6 +24,7 @@ data/gemini_files_cache.json
 data/plex_last_played.json
 data/plex_last_watched.json
 data/music_suggestions.json
+data/grimmory_sync_state.json
 book_cache.json
 notified_books.json
 tests/
