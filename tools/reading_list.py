@@ -7,6 +7,7 @@ import os
 from google.genai import types
 
 from tools._common import get_cog, unpack_tool_args
+from utils.tmdb import normalize_rating
 
 
 ADD_BOOK_TOOL = types.FunctionDeclaration(
@@ -61,8 +62,8 @@ ADD_BOOK_TOOL = types.FunctionDeclaration(
                 description="Total number of pages in the book (>= 0). Auto-filled from book metadata if omitted when adding.",
             ),
             "rating": types.Schema(
-                type=types.Type.INTEGER,
-                description="User rating for the book from 1 to 5 stars (0 to clear).",
+                type=types.Type.NUMBER,
+                description="User rating for the book from 0.5 to 5.0 stars in 0.5 increments (0 to clear).",
             ),
         },
         required=["title"],
@@ -139,8 +140,8 @@ UPDATE_BOOK_TOOL = types.FunctionDeclaration(
                 description="Total number of pages in the book (>= 0).",
             ),
             "rating": types.Schema(
-                type=types.Type.INTEGER,
-                description="User rating for the book from 1 to 5 stars (0 to clear).",
+                type=types.Type.NUMBER,
+                description="User rating for the book from 0.5 to 5.0 stars in 0.5 increments (0 to clear).",
             ),
         },
         required=["query"],
@@ -234,7 +235,7 @@ async def handle_add_book(bot, args: dict, user_id: str = None, context: dict | 
     final_current_page = max(0, int(raw_curr if raw_curr is not None else 0))
     if status == "read" and final_total_pages > 0 and final_current_page == 0:
         final_current_page = final_total_pages
-    final_rating = max(0, min(5, int(raw_rating if raw_rating is not None else 0)))
+    final_rating = normalize_rating(raw_rating)
 
     today = datetime.now().strftime("%Y-%m-%d")
     final_start = start_date if start_date else (today if status in ["read", "reading"] else "")
@@ -270,7 +271,7 @@ async def handle_add_book(bot, args: dict, user_id: str = None, context: dict | 
         else:
             details.append(f"page: {final_current_page}")
     if final_rating > 0:
-        details.append(f"rating: {final_rating}/5")
+        details.append(f"rating: {final_rating:g}/5")
     detail_str = f", {', '.join(details)}" if details else ""
     return f"Successfully added '{title or 'Unknown Title'}' by {author or 'Unknown Author'} (status: {status}{detail_str}) to the reading list."
 
@@ -316,14 +317,14 @@ async def handle_get_reading_list(bot, args: dict, user_id: str = None, context:
         extras = []
         curr_p = int(b.get("currentPage") or 0)
         total_p = int(b.get("totalPages") or 0)
-        rating = int(b.get("rating") or 0)
+        rating = normalize_rating(b.get("rating", 0.0))
         if total_p > 0:
             pct = round((curr_p / total_p) * 100)
             extras.append(f"Progress: {curr_p}/{total_p} pages ({pct}%)")
         elif curr_p > 0:
             extras.append(f"Page: {curr_p}")
         if rating > 0:
-            extras.append(f"Rating: {rating}/5 ★")
+            extras.append(f"Rating: {rating:g}/5 ★")
         if b.get("isbn"):
             extras.append(f"ISBN: {b['isbn']}")
         if b.get("publishDate"):
@@ -394,14 +395,14 @@ async def handle_update_book(bot, args: dict, user_id: str = None, context: dict
         details = [f"Status: {status}"]
         curr_p = int(updated_rec.get("currentPage") or 0)
         total_p = int(updated_rec.get("totalPages") or 0)
-        rating = int(updated_rec.get("rating") or 0)
+        rating = normalize_rating(updated_rec.get("rating", 0.0))
         if total_p > 0:
             pct = round((curr_p / total_p) * 100)
             details.append(f"Progress: {curr_p}/{total_p} pages ({pct}%)")
         elif curr_p > 0:
             details.append(f"Page: {curr_p}")
         if rating > 0:
-            details.append(f"Rating: {rating}/5")
+            details.append(f"Rating: {rating:g}/5")
         return f"Successfully updated '{title}' ({', '.join(details)})."
     except Exception as e:
         return f"Error updating book: {e}"

@@ -14,6 +14,22 @@ from utils.db import (
     run_in_executor,
 )
 from utils.discord_helpers import UNLINKED_ACCOUNT_MESSAGE
+from utils.tmdb import format_rating, normalize_rating
+
+RATING_CHOICES = [
+    app_commands.Choice(name="½ (0.5)", value=0.5),
+    app_commands.Choice(name="★ (1.0)", value=1.0),
+    app_commands.Choice(name="★½ (1.5)", value=1.5),
+    app_commands.Choice(name="★★ (2.0)", value=2.0),
+    app_commands.Choice(name="★★½ (2.5)", value=2.5),
+    app_commands.Choice(name="★★★ (3.0)", value=3.0),
+    app_commands.Choice(name="★★★½ (3.5)", value=3.5),
+    app_commands.Choice(name="★★★★ (4.0)", value=4.0),
+    app_commands.Choice(name="★★★★½ (4.5)", value=4.5),
+    app_commands.Choice(name="★★★★★ (5.0)", value=5.0),
+]
+
+EDIT_RATING_CHOICES = [app_commands.Choice(name="Clear Rating (0)", value=0.0)] + RATING_CHOICES
 
 class ReadingList(commands.Cog):
     def __init__(self, bot):
@@ -37,14 +53,14 @@ class ReadingList(commands.Cog):
         cover_image="Optional cover image for the book",
         current_page="Current page number (>= 0)",
         total_pages="Total number of pages (>= 0, auto-filled if omitted)",
-        rating="Rating from 1 to 5 stars"
+        rating="Rating from 0.5 to 5.0 stars"
     )
     @app_commands.choices(status=[
         app_commands.Choice(name="Planned", value="planned"),
         app_commands.Choice(name="Reading", value="reading"),
         app_commands.Choice(name="Read", value="read"),
         app_commands.Choice(name="Dropped", value="dropped"),
-    ])
+    ], rating=RATING_CHOICES)
     async def add_book(
         self,
         interaction: discord.Interaction,
@@ -60,7 +76,7 @@ class ReadingList(commands.Cog):
         cover_image: discord.Attachment = None,
         current_page: int | None = None,
         total_pages: int | None = None,
-        rating: int | None = None,
+        rating: app_commands.Choice[float] | None = None,
     ):
         if not title and not isbn:
             await interaction.response.send_message("You must provide either a title or an ISBN.", ephemeral=True)
@@ -124,7 +140,7 @@ class ReadingList(commands.Cog):
         final_current_page = max(0, int(current_page if current_page is not None else 0))
         if status_val == "read" and final_total_pages > 0 and final_current_page == 0:
             final_current_page = final_total_pages
-        final_rating = max(0, min(5, int(rating if rating is not None else 0)))
+        final_rating = normalize_rating(rating.value if rating is not None else 0.0)
 
         try:
             await self.add_book_to_pocketbase(
@@ -153,7 +169,7 @@ class ReadingList(commands.Cog):
                 else:
                     extras.append(f"Page {final_current_page}")
             if final_rating > 0:
-                extras.append(f"Rating: {'⭐' * final_rating} ({final_rating}/5)")
+                extras.append(f"Rating: {format_rating(final_rating)}")
             extra_str = f" [{' | '.join(extras)}]" if extras else ""
             await interaction.followup.send(
                 f"Successfully added **{title}** by {author} to the reading list!{extra_str}"
@@ -179,7 +195,7 @@ class ReadingList(commands.Cog):
         completed: str = "",
         current_page: int = 0,
         total_pages: int = 0,
-        rating: int = 0,
+        rating: float = 0.0,
         **kwargs,
     ):
         isbn = isbn.replace("-", "").replace(" ", "").strip() if isbn else ""
@@ -197,7 +213,7 @@ class ReadingList(commands.Cog):
 
         safe_curr = max(0, int(raw_curr or 0))
         safe_total = max(0, int(raw_total or 0))
-        safe_rating = max(0, min(5, int(raw_rating or 0)))
+        safe_rating = normalize_rating(raw_rating)
 
         if status_val == "read" and safe_total > 0 and safe_curr == 0:
             safe_curr = safe_total
@@ -258,7 +274,7 @@ class ReadingList(commands.Cog):
                         "imageUrl": get_pb_field(r, "imageUrl", get_pb_field(r, "image_url")),
                         "currentPage": int(get_pb_field(r, "currentPage", get_pb_field(r, "current_page", 0)) or 0),
                         "totalPages": int(get_pb_field(r, "totalPages", get_pb_field(r, "total_pages", 0)) or 0),
-                        "rating": int(get_pb_field(r, "rating", 0) or 0),
+                        "rating": normalize_rating(get_pb_field(r, "rating", 0.0)),
                     })
                 return result
             except Exception as e:
@@ -368,7 +384,7 @@ class ReadingList(commands.Cog):
                 payload["totalPages"] = max(0, int(update_data["total_pages"]))
 
             if "rating" in update_data and update_data["rating"] is not None:
-                payload["rating"] = max(0, min(5, int(update_data["rating"])))
+                payload["rating"] = normalize_rating(update_data["rating"])
 
             # Auto-fill start/end dates and currentPage on status transitions
             new_status = payload.get("status")
@@ -418,7 +434,7 @@ class ReadingList(commands.Cog):
                 "imageUrl": get_pb_field(updated_rec, "imageUrl", get_pb_field(updated_rec, "image_url", payload.get("imageUrl", get_pb_field(matched, "imageUrl")))),
                 "currentPage": int(get_pb_field(updated_rec, "currentPage", get_pb_field(updated_rec, "current_page", payload.get("currentPage", get_pb_field(matched, "currentPage", 0)))) or 0),
                 "totalPages": int(get_pb_field(updated_rec, "totalPages", get_pb_field(updated_rec, "total_pages", payload.get("totalPages", get_pb_field(matched, "totalPages", 0)))) or 0),
-                "rating": int(get_pb_field(updated_rec, "rating", payload.get("rating", get_pb_field(matched, "rating", 0))) or 0),
+                "rating": normalize_rating(get_pb_field(updated_rec, "rating", payload.get("rating", get_pb_field(matched, "rating", 0.0)))),
             }
 
         return await run_in_executor(_update)
@@ -514,14 +530,14 @@ class ReadingList(commands.Cog):
         cover_image="Optional cover image to upload",
         current_page="Current page number (>= 0)",
         total_pages="Total number of pages (>= 0)",
-        rating="Rating from 1 to 5 stars (0 to clear)"
+        rating="Rating from 0.5 to 5.0 stars (0 to clear)"
     )
     @app_commands.choices(status=[
         app_commands.Choice(name="Planned", value="planned"),
         app_commands.Choice(name="Reading", value="reading"),
         app_commands.Choice(name="Read", value="read"),
         app_commands.Choice(name="Dropped", value="dropped"),
-    ])
+    ], rating=EDIT_RATING_CHOICES)
     async def edit_book(
         self,
         interaction: discord.Interaction,
@@ -536,7 +552,7 @@ class ReadingList(commands.Cog):
         cover_image: discord.Attachment | None = None,
         current_page: int | None = None,
         total_pages: int | None = None,
-        rating: int | None = None,
+        rating: app_commands.Choice[float] | None = None,
     ):
         await interaction.response.defer(ephemeral=True)
 
@@ -560,7 +576,7 @@ class ReadingList(commands.Cog):
         if total_pages is not None:
             update_data["totalPages"] = total_pages
         if rating is not None:
-            update_data["rating"] = rating
+            update_data["rating"] = float(rating.value)
 
         cover_file = None
         if cover_image:
@@ -588,9 +604,9 @@ class ReadingList(commands.Cog):
                 details.append(f"Progress: {eff_curr}/{eff_total} pages ({pct}%)")
             elif eff_curr > 0:
                 details.append(f"Page: {eff_curr}")
-            eff_rating = updated_record.get("rating", 0)
+            eff_rating = normalize_rating(updated_record.get("rating", 0.0))
             if eff_rating > 0:
-                details.append(f"Rating: {'⭐' * eff_rating} ({eff_rating}/5)")
+                details.append(f"Rating: {format_rating(eff_rating)}")
             await interaction.followup.send(f"Successfully updated **{title}**! ({' | '.join(details)})")
         except Exception as e:
             sentry_sdk.capture_exception(e)
