@@ -22,6 +22,7 @@ from cogs.api_routes import auth as auth_routes
 from cogs.api_routes import books as book_routes
 from cogs.api_routes import embeds as plex_embeds
 from cogs.api_routes import plex as plex_routes
+from cogs.api_routes import status as status_routes
 
 
 def _get_api_port() -> int:
@@ -42,6 +43,7 @@ class API(commands.Cog):
 
         self.app.add_routes([
             aiohttp.web.get('/api/health', self.handle_health),
+            aiohttp.web.get('/api/status', self.handle_status),
             aiohttp.web.post('/api/auth/request-pin', self.handle_request_pin),
             aiohttp.web.post('/api/auth/link-discord', self.handle_link_discord),
             aiohttp.web.post('/api/auth/unlink-discord', self.handle_unlink_discord),
@@ -79,6 +81,7 @@ class API(commands.Cog):
         self.rate_limiter = RateLimiter()
         self.rate_limits = self.rate_limiter.rate_limits
         self.plex_monitor = PlexMusicMonitor()
+        self.status_monitor = status_routes.StatusMonitor()
 
         self.pb_url = os.getenv("POCKETBASE_URL")
 
@@ -104,6 +107,7 @@ class API(commands.Cog):
     async def cog_unload(self):
         self.cleanup_task.cancel()
         await self.plex_monitor.close()
+        await self.status_monitor.close()
         if self.runner:
             await self.runner.cleanup()
 
@@ -115,6 +119,12 @@ class API(commands.Cog):
 
     async def handle_health(self, request: aiohttp.web.Request):
         return aiohttp.web.json_response({"status": "ok", "service": "shisho-api-v2"})
+
+    async def handle_status(self, request: aiohttp.web.Request):
+        return await status_routes.handle_status(
+            request,
+            status_monitor=self.status_monitor,
+        )
 
     async def handle_request_pin(self, request: aiohttp.web.Request):
         return await auth_routes.handle_request_pin(
