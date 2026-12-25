@@ -10,7 +10,7 @@ from typing import Any, Awaitable, Callable
 import aiohttp
 import sentry_sdk
 
-from utils.db import run_in_executor
+from utils.db import is_pb_transient_error, run_in_executor
 
 from .store import (
     fetch_all_unsent_reminders,
@@ -22,6 +22,8 @@ from .time_utils import parse_remind_at
 
 MAX_DISPATCHED_IDS = 1000
 DISPATCHED_ID_TTL_SECONDS = 24 * 3600
+SYNC_FAILURE_REPORT_THRESHOLD = 5
+SYNC_FAILURE_REPEAT_INTERVAL = 20
 
 
 class ReminderScheduler:
@@ -38,6 +40,7 @@ class ReminderScheduler:
         *,
         max_dispatched_ids: int = MAX_DISPATCHED_IDS,
         dispatched_ttl_seconds: float = DISPATCHED_ID_TTL_SECONDS,
+        sync_failure_report_threshold: int = SYNC_FAILURE_REPORT_THRESHOLD,
     ):
         self.bot = bot
         self.pb_url = pb_url
@@ -56,6 +59,8 @@ class ReminderScheduler:
         self.dispatch_lock = asyncio.Lock()
         self.sse_task: asyncio.Task | None = None
         self.user_cache: dict[str, tuple[str | None, bool]] = {}
+        self._consecutive_sync_failures: int = 0
+        self._sync_failure_report_threshold: int = max(1, sync_failure_report_threshold)
 
     def start(self) -> None:
         """Start the SSE realtime listener task."""
@@ -210,12 +215,10 @@ class ReminderScheduler:
 
         def _fetch_user_and_claim():
             try:
-                pb = self._get_pb_client()
-                try:
-                    current_rec = pb.collection("reminders").get_one(record_id)
-                except Exception:
-                    pb = self._get_pb_client(refresh=True)
-                    current_rec = pb.collection("reminders").get_one(record_id)
+                pb, current_rec = with_pb_retry(
+                    self._get_pb_client,
+                    lambda client: (client, client.collection("reminders").get_one(record_id)),
+                )
                 if get_pb_field(current_rec, "is_sent", False):
                     return None, None, False, False
             except Exception:
@@ -229,15 +232,16 @@ class ReminderScheduler:
 
             # Mark is_sent = True in PocketBase immediately to claim it
             try:
-                pb.collection("reminders").update(record_id, {"is_sent": True})
+                with_pb_retry(
+                    self._get_pb_client,
+                    lambda client: client.collection("reminders").update(
+                        record_id, {"is_sent": True}
+                    ),
+                )
             except Exception as e:
                 print(f"Failed to pre-mark reminder {record_id} as sent in PB: {e}")
-                try:
-                    pb = self._get_pb_client(refresh=True)
-                    pb.collection("reminders").update(record_id, {"is_sent": True})
-                except Exception as e2:
-                    print(f"Retry marking reminder {record_id} as sent also failed: {e2}")
-                    sentry_sdk.capture_exception(e2)
+                if not is_pb_transient_error(e):
+                    sentry_sdk.capture_exception(e)
 
             if not pb_user_id:
                 pb_user_id = get_pb_field(record_data, "owner", "")
@@ -451,18 +455,34 @@ class ReminderScheduler:
     # -------------------------------------------------------------
     async def sync_pending_reminders(self) -> None:
         """Fetch all unsent reminders from PocketBase and synchronize in-memory timers."""
-        def _fetch_unsent():
-            try:
-                return fetch_all_unsent_reminders(self._get_pb_client)
-            except Exception as e:
-                sentry_sdk.capture_exception(e)
-                return []
-
         try:
-            records = await run_in_executor(_fetch_unsent)
+            records = await run_in_executor(
+                fetch_all_unsent_reminders, self._get_pb_client
+            )
         except Exception as e:
-            sentry_sdk.capture_exception(e)
+            if is_pb_transient_error(e):
+                self._consecutive_sync_failures += 1
+                print(
+                    f"PocketBase reminders sync transient error "
+                    f"({self._consecutive_sync_failures}): {type(e).__name__}: {e}"
+                )
+                count = self._consecutive_sync_failures
+                threshold = self._sync_failure_report_threshold
+                if count == threshold or (
+                    count > threshold
+                    and (count - threshold) % SYNC_FAILURE_REPEAT_INTERVAL == 0
+                ):
+                    sentry_sdk.capture_exception(e)
+            else:
+                sentry_sdk.capture_exception(e)
             return
+
+        if self._consecutive_sync_failures > 0:
+            print(
+                f"PocketBase reminders sync recovered after "
+                f"{self._consecutive_sync_failures} transient failure(s)."
+            )
+            self._consecutive_sync_failures = 0
 
         server_unsent_ids: set[str] = set()
         active_ids: set[str] = set()

@@ -3,7 +3,9 @@
 import json
 from typing import Any, Callable, TypeVar
 
-from utils.db import get_pb_field
+from pocketbase.errors import ClientResponseError
+
+from utils.db import get_pb_field, is_pb_auth_error, is_pb_transient_error
 
 T = TypeVar("T")
 
@@ -19,11 +21,15 @@ def with_pb_retry(
     get_pb_client_fn: Callable[..., Any],
     operation: Callable[[Any], T],
 ) -> T:
-    """Execute a PocketBase operation, retrying once with a refreshed client on error."""
+    """Execute a PocketBase operation, retrying once with a refreshed client on auth errors."""
     pb = get_pb_client_fn()
     try:
         return operation(pb)
-    except Exception:
+    except Exception as exc:
+        if is_pb_transient_error(exc):
+            raise
+        if isinstance(exc, ClientResponseError) and not is_pb_auth_error(exc):
+            raise
         pb = get_pb_client_fn(refresh=True)
         return operation(pb)
 

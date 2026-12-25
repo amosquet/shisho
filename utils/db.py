@@ -8,14 +8,55 @@ import asyncio
 import functools
 import json
 import os
+import threading
 from typing import Any, Callable, TypeVar, Union
 
+import httpx
 from pocketbase import PocketBase
 from pocketbase.client import FileUpload
+from pocketbase.errors import ClientResponseError
 
 T = TypeVar("T")
 
 _pb_client: PocketBase | None = None
+_pb_client_lock = threading.Lock()
+
+DEFAULT_PB_TIMEOUT_SECONDS = 15.0
+TRANSIENT_PB_STATUS_CODES = frozenset(
+    {408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530}
+)
+
+
+def get_pb_timeout() -> httpx.Timeout:
+    """Return the configured httpx.Timeout for PocketBase requests."""
+    raw = os.getenv("POCKETBASE_TIMEOUT", "")
+    try:
+        timeout_s = float(raw) if raw.strip() else DEFAULT_PB_TIMEOUT_SECONDS
+    except ValueError:
+        timeout_s = DEFAULT_PB_TIMEOUT_SECONDS
+    timeout_s = max(1.0, timeout_s)
+    return httpx.Timeout(timeout_s, connect=min(10.0, timeout_s))
+
+
+def is_pb_auth_error(exc: BaseException) -> bool:
+    """Return True if an exception indicates a PocketBase 401/403 authentication error."""
+    return getattr(exc, "status", None) in (401, 403) or getattr(
+        exc, "status_code", None
+    ) in (401, 403)
+
+
+def is_pb_transient_error(exc: BaseException) -> bool:
+    """Return True if an exception looks like a transient network, timeout, or 5xx error."""
+    if isinstance(exc, (httpx.TransportError, TimeoutError, ConnectionError, OSError)):
+        return True
+    if getattr(exc, "status", None) in TRANSIENT_PB_STATUS_CODES:
+        return True
+    if getattr(exc, "status_code", None) in TRANSIENT_PB_STATUS_CODES:
+        return True
+    orig = getattr(exc, "original_error", None)
+    if isinstance(orig, (httpx.TransportError, TimeoutError, ConnectionError, OSError)):
+        return True
+    return False
 
 
 def get_pb_url(url: str | None = None) -> str:
@@ -53,14 +94,15 @@ def get_pb_client(
     if not target_url or not target_user or not target_password:
         raise ValueError("PocketBase configuration missing in environment variables.")
 
-    if not refresh and _pb_client is not None:
-        if getattr(_pb_client.auth_store, "is_valid", False):
-            return _pb_client
+    with _pb_client_lock:
+        if not refresh and _pb_client is not None:
+            if getattr(_pb_client.auth_store, "is_valid", False):
+                return _pb_client
 
-    client = PocketBase(target_url)
-    client.collection("users").auth_with_password(target_user, target_password)
-    _pb_client = client
-    return _pb_client
+        client = PocketBase(target_url, timeout=get_pb_timeout())
+        client.collection("users").auth_with_password(target_user, target_password)
+        _pb_client = client
+        return _pb_client
 
 
 def validate_pb_token(token: str, url: str | None = None) -> Any:
@@ -73,7 +115,7 @@ def validate_pb_token(token: str, url: str | None = None) -> Any:
         return None
     try:
         target_url = get_pb_url(url)
-        client = PocketBase(target_url)
+        client = PocketBase(target_url, timeout=get_pb_timeout())
         client.auth_store.save(token, None)
         result = client.collection("shisho_users").auth_refresh()
         return getattr(result, "record", result)

@@ -5,6 +5,7 @@ import shutil
 import traceback
 from pathlib import Path
 
+import aiohttp
 import discord
 import sentry_sdk
 from discord.ext import commands
@@ -19,6 +20,42 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 _raw_owner_id = os.getenv("OWNER_ID", "0")
 OWNER_ID = int(_raw_owner_id) if _raw_owner_id.isdigit() else 0
 
+def _sentry_before_send(event: dict, hint: dict) -> dict | None:
+    """Drop expected transient Discord gateway reconnect log errors."""
+    log_record = hint.get("log_record")
+    logger_name = (
+        getattr(log_record, "name", None)
+        if log_record is not None
+        else event.get("logger")
+    )
+    if logger_name == "discord.client":
+        if log_record is not None:
+            log_msg = log_record.getMessage()
+        else:
+            logentry = event.get("logentry") or {}
+            log_msg = (
+                logentry.get("formatted")
+                or logentry.get("message")
+                or event.get("message")
+                or ""
+            )
+        if "Attempting a reconnect" in str(log_msg):
+            exc_info = hint.get("exc_info")
+            exc = exc_info[1] if exc_info and len(exc_info) >= 2 else None
+            if exc is None or isinstance(
+                exc,
+                (
+                    aiohttp.ClientError,
+                    asyncio.TimeoutError,
+                    TimeoutError,
+                    ConnectionError,
+                    OSError,
+                ),
+            ):
+                return None
+    return event
+
+
 # Initialise Sentry
 SENTRY_DSN = os.getenv("SENTRY_DSN")
 if SENTRY_DSN and SENTRY_DSN.startswith(("http://", "https://")):
@@ -31,6 +68,7 @@ if SENTRY_DSN and SENTRY_DSN.startswith(("http://", "https://")):
             # Set profiles_sample_rate to 1.0 to capture 100%
             # of transactions for profiling.
             profiles_sample_rate=1.0,
+            before_send=_sentry_before_send,
         )
     except Exception as e:
         print(f"Failed to initialize Sentry: {e}")
@@ -217,6 +255,12 @@ async def main():
         print("Error: DISCORD_TOKEN not found in environment variables.")
         print("Please copy .env.example to .env and fill in your tokens.")
         return
+    try:
+        from sentry_sdk.integrations.asyncio import enable_asyncio_integration
+
+        enable_asyncio_integration(task_spans=False)
+    except Exception as e:
+        print(f"Failed to enable Sentry asyncio integration: {e}")
     bot = ShishoBot()
     async with bot:
         await bot.start(TOKEN)
